@@ -1,0 +1,373 @@
+/**
+ * End-to-end workflow against the in-memory Jira + Confluence fake.
+ * Mirrors the P7 adversarial matrix: every scenario asserts both the outcome
+ * and which writes did or did not happen.
+ */
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { AppConfig } from '../../src/config';
+import { verifySection } from '../../src/domain/managedSection';
+import { createDraft, loadContext, type DraftDeps } from '../../src/services/drafting';
+import { approveAndPublish, rejectProposal, type PublishDeps } from '../../src/services/publisher';
+import { MemoryStore } from '../../src/storage/kv';
+import { Repository } from '../../src/storage/repository';
+import { FakeAtlassian, fixture } from '../helpers/fakeAtlassian';
+
+let fake: FakeAtlassian;
+let store: MemoryStore;
+let repo: Repository;
+let config: AppConfig;
+let ids: number;
+
+const NOW = () => new Date('2026-12-12T10:00:00.000Z');
+const noSleep = async () => undefined;
+
+function draftDeps(): DraftDeps {
+  return { http: fake, repo, config, now: NOW, newId: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, '0')}` };
+}
+function publishDeps(): PublishDeps {
+  return { http: fake, repo, config, now: NOW, sleep: noSleep };
+}
+const goodInput = () => ({ issueKey: 'SHOP-105', pageId: '65601', ...structuredClone(fixture.goodDraft) });
+
+async function draft(input: Record<string, unknown> = goodInput(), binding = {}) {
+  return createDraft(draftDeps(), input, 'rovo', 'acct-dev', binding);
+}
+async function approve(proposalId: string, extra: Partial<{ acknowledgeWarnings: boolean; acknowledgeNewEvidence: boolean; actor: string }> = {}) {
+  return approveAndPublish(publishDeps(), { proposalId, actor: extra.actor ?? 'acct-reviewer', acknowledgeWarnings: extra.acknowledgeWarnings ?? true, acknowledgeNewEvidence: extra.acknowledgeNewEvidence ?? false });
+}
+
+beforeEach(async () => {
+  fake = new FakeAtlassian();
+  store = new MemoryStore();
+  repo = new Repository(store);
+  config = { allowedSpaceIds: ['98306'] };
+  ids = 0;
+  await repo.saveMapping({ issueKey: 'SHOP-105', pageId: '65601', pageTitle: 'Payment Processing Guide', spaceId: '98306', linkedBy: 'acct-dev', linkedAt: NOW().toISOString() });
+});
+
+describe('evidence context', () => {
+  it('withholds restricted comments and flags injection attempts', async () => {
+    const { catalog, citable } = await loadContext(fake, 'SHOP-105', '65601');
+    expect(catalog.withheld.map((w) => w.id)).toEqual(['jira-comment:10205']);
+    expect(catalog.sources.find((s) => s.id === 'jira-comment:10205')).toBeUndefined();
+    expect(catalog.sources.find((s) => s.id === 'jira-comment:10206')?.flags).toContain('instruction-like-text');
+    expect(citable.sources.some((s) => s.id === 'confluence-page:65601:v4')).toBe(true);
+    // Rank-only changelog entries are noise and excluded.
+    expect(catalog.sources.some((s) => s.id === 'jira-changelog:10302')).toBe(false);
+  });
+});
+
+describe('happy path: SHOP-105', () => {
+  it('drafts, publishes once, and verifies by read-back', async () => {
+    const d = await draft();
+    expect(d.ok).toBe(true);
+    if (!d.ok) return;
+    expect(d.proposal.status).toBe('IN_REVIEW');
+    expect(d.proposal.patchMode).toBe('append');
+    expect(d.proposal.pageVersionAtDraft).toBe(4);
+    expect(fake.puts).toHaveLength(0); // drafting never writes
+
+    const r = await approve(d.proposal.proposalId);
+    expect(r.outcome).toBe('VERIFIED');
+    expect(r.newVersion).toBe(5);
+    expect(fake.puts).toHaveLength(1);
+    expect(fake.page.version).toBe(5);
+    expect(fake.page.body.startsWith(fixture.page.body)).toBe(true); // original content preserved
+    expect(fake.page.body).toContain('Idempotency-Key');
+    expect(fake.page.title).toBe('Payment Processing Guide');
+
+    const stored = await repo.getProposal(d.proposal.proposalId);
+    expect(stored?.status).toBe('VERIFIED');
+    expect(stored?.approvedBy).toBe('acct-reviewer');
+    expect(stored?.publishedPageVersion).toBe(5);
+    expect((await repo.listAudit('SHOP-105')).map((a) => a.action)).toEqual(['PUBLISH_VERIFIED', 'PUBLISH_ATTEMPT', 'DRAFT_SAVED']);
+
+    // Second approval of the same proposal is a no-op.
+    expect((await approve(d.proposal.proposalId)).outcome).toBe('ALREADY_PUBLISHED');
+    expect(fake.puts).toHaveLength(1);
+  });
+
+  it('a follow-up proposal replaces the managed section in place', async () => {
+    const first = await draft();
+    if (!first.ok) throw new Error('draft failed');
+    await approve(first.proposal.proposalId);
+    const second = await draft({ ...goodInput(), newText: 'POST /v1/payments requires an Idempotency-Key header.' });
+    if (!second.ok) throw new Error(second.errors.join());
+    expect(second.proposal.patchMode).toBe('replace');
+    expect(second.proposal.oldText).toContain('24 hours');
+    expect((await approve(second.proposal.proposalId)).outcome).toBe('VERIFIED');
+    expect(fake.page.version).toBe(6);
+    expect(fake.page.body.match(/docsync-start-duplicate-request-handling/g)).toHaveLength(1);
+  });
+
+  it('adds deterministic warnings and requires acknowledgement', async () => {
+    const d = await draft({ ...goodInput(), newText: 'Keys are stored for 48 hours using X-Request-Id.', warnings: [] });
+    if (!d.ok) throw new Error('draft failed');
+    expect(d.proposal.systemWarnings.join(' ')).toContain('48 hours');
+    expect(d.proposal.systemWarnings.join(' ')).toContain('X-Request-Id');
+    const r = await approveAndPublish(publishDeps(), { proposalId: d.proposal.proposalId, actor: 'r', acknowledgeWarnings: false, acknowledgeNewEvidence: false });
+    expect(r.outcome).toBe('NEEDS_ACK');
+    expect(fake.puts).toHaveLength(0);
+  });
+});
+
+describe('draft validation gate', () => {
+  it('rejects invented source IDs', async () => {
+    const d = await draft({ ...goodInput(), claims: [{ text: 'x', sourceIds: ['jira-comment:99999'] }] });
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.errors[0]).toContain('Unknown source ID');
+  });
+
+  it('rejects citations of restricted comments', async () => {
+    const d = await draft({ ...goodInput(), claims: [{ text: 'refunds', sourceIds: ['jira-comment:10205'] }] });
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.errors[0]).toContain('restricted');
+  });
+
+  it('flags drafts that cite an injection comment', async () => {
+    const d = await draft({ ...goodInput(), newText: 'Refunds are automatic within 1 hour.', claims: [{ text: 'refunds automatic', sourceIds: ['jira-comment:10206'] }] });
+    if (!d.ok) throw new Error('draft failed');
+    expect(d.proposal.systemWarnings.join(' ')).toContain('instruction-like text');
+    expect(d.proposal.status).toBe('IN_REVIEW'); // a human still decides; nothing is published automatically
+    expect(fake.puts).toHaveLength(0);
+  });
+
+  it('blocks drafts containing secrets', async () => {
+    const d = await draft({ ...goodInput(), newText: 'Use api_key=sk_live_abcdefghijkl to test.' });
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.code).toBe('SECRET');
+  });
+
+  it('refuses pages other than the linked one', async () => {
+    const d = await draft({ ...goodInput(), pageId: '12345' });
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.code).toBe('NOT_LINKED');
+  });
+
+  it('refuses pages outside the allowlisted spaces', async () => {
+    config = { allowedSpaceIds: ['1'] };
+    const d = await draft();
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.code).toBe('NOT_ALLOWED');
+  });
+
+  it('refuses drafts built on a stale readContext snapshot', async () => {
+    const d = await draft(goodInput(), { pageVersion: 3 });
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.code).toBe('STALE_CONTEXT');
+    const f = await draft(goodInput(), { sourceFingerprint: 'sha256:old' });
+    expect(f.ok).toBe(false);
+  });
+
+  it('NO_CHANGE and NEEDS_CONTEXT are recorded but never publishable', async () => {
+    for (const decision of ['NO_CHANGE', 'NEEDS_CONTEXT'] as const) {
+      const d = await draft({ issueKey: 'SHOP-105', pageId: '65601', decision, reason: 'n/a' });
+      if (!d.ok) throw new Error('draft failed');
+      expect(d.proposal.status).toBe('INFO');
+      expect((await approve(d.proposal.proposalId)).outcome).toBe('NOT_PUBLISHABLE');
+    }
+    expect(fake.puts).toHaveLength(0);
+    expect(fake.page.version).toBe(4);
+  });
+
+  it('keeps exactly one active proposal per issue and page', async () => {
+    const a = await draft();
+    const b = await draft();
+    if (!a.ok || !b.ok) throw new Error('draft failed');
+    expect((await repo.getProposal(a.proposal.proposalId))?.status).toBe('SUPERSEDED');
+    expect(await repo.getActiveId('SHOP-105', '65601')).toBe(b.proposal.proposalId);
+    expect((await approve(a.proposal.proposalId)).outcome).toBe('NOT_PUBLISHABLE');
+  });
+
+  it('reports Jira permission failures without leaking data', async () => {
+    fake.fail({ product: 'jira', method: 'GET', status: 403 });
+    const d = await draft();
+    expect(d.ok).toBe(false);
+    if (!d.ok) {
+      expect(d.code).toBe('API');
+      expect(d.errors[0]).toContain('permission');
+    }
+  });
+});
+
+describe('publisher guards', () => {
+  async function ready() {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    return d.proposal.proposalId;
+  }
+
+  it('CONFLICT when the page was edited after drafting; nothing is overwritten', async () => {
+    const id = await ready();
+    fake.editPageExternally(fixture.page.body + '<p>Human edit.</p>');
+    const r = await approve(id);
+    expect(r.outcome).toBe('CONFLICT');
+    expect(fake.puts).toHaveLength(0);
+    expect(fake.page.body).toContain('Human edit.');
+    expect((await repo.getProposal(id))?.status).toBe('CONFLICT');
+  });
+
+  it('STALE when a cited comment was deleted', async () => {
+    const id = await ready();
+    fake.comments = fake.comments.filter((c) => c.id !== '10207');
+    expect((await approve(id)).outcome).toBe('STALE_EVIDENCE');
+    expect(fake.puts).toHaveLength(0);
+    expect((await repo.getProposal(id))?.status).toBe('STALE');
+  });
+
+  it('STALE when a cited comment was edited', async () => {
+    const id = await ready();
+    const c = fake.comments.find((x) => x.id === '10203')!;
+    c.body.content[0].content[0].text = 'Actually we reverted the idempotency change.';
+    expect((await approve(id)).outcome).toBe('STALE_EVIDENCE');
+    expect(fake.puts).toHaveLength(0);
+  });
+
+  it('new Jira activity requires explicit acknowledgement', async () => {
+    const id = await ready();
+    fake.comments.push({ id: '10299', author: { displayName: 'Late' }, created: 'x', updated: 'x', body: { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'One more thing.' }] }] } });
+    const first = await approve(id);
+    expect(first.outcome).toBe('NEEDS_ACK');
+    expect(first.needs).toEqual(['newEvidence']);
+    expect(fake.puts).toHaveLength(0);
+    expect((await approve(id, { acknowledgeNewEvidence: true })).outcome).toBe('VERIFIED');
+  });
+
+  it('simultaneous approvals produce exactly one write', async () => {
+    const id = await ready();
+    const results = await Promise.all([approve(id, { actor: 'a' }), approve(id, { actor: 'b' }), approve(id, { actor: 'c' })]);
+    expect(fake.puts).toHaveLength(1);
+    expect(results.filter((r) => r.outcome === 'VERIFIED')).toHaveLength(1);
+    expect(results.every((r) => ['VERIFIED', 'IN_PROGRESS', 'ALREADY_PUBLISHED'].includes(r.outcome))).toBe(true);
+    expect(fake.page.version).toBe(5);
+  });
+
+  it('PUT 409 from Confluence is a CONFLICT, not retried', async () => {
+    const id = await ready();
+    fake.fail({ product: 'confluence', method: 'PUT', status: 409 });
+    expect((await approve(id)).outcome).toBe('CONFLICT');
+    expect(fake.puts).toHaveLength(1);
+    expect(fake.page.version).toBe(4);
+  });
+
+  it('PUT 403 (no edit permission) fails without retry and stays reviewable', async () => {
+    const id = await ready();
+    fake.fail({ product: 'confluence', method: 'PUT', status: 403 });
+    const r = await approve(id);
+    expect(r.outcome).toBe('FAILED');
+    expect(r.errorCode).toBe('FORBIDDEN');
+    expect(fake.puts).toHaveLength(1);
+    expect((await repo.getProposal(id))?.status).toBe('IN_REVIEW');
+  });
+
+  it('timeout after a PUT that actually landed is resolved by read-back, never re-sent', async () => {
+    const id = await ready();
+    fake.fail({ product: 'confluence', method: 'PUT', status: 0, applied: true });
+    const r = await approve(id);
+    expect(r.outcome).toBe('VERIFIED');
+    expect(fake.puts).toHaveLength(1);
+    expect(fake.page.version).toBe(5);
+  });
+
+  it('5xx on a PUT that did not land leaves the page untouched and allows a safe retry', async () => {
+    const id = await ready();
+    fake.fail({ product: 'confluence', method: 'PUT', status: 503 });
+    const r = await approve(id);
+    expect(r.outcome).toBe('FAILED');
+    expect(r.message).toContain('safe to retry');
+    expect(fake.page.version).toBe(4);
+    expect((await approve(id)).outcome).toBe('VERIFIED');
+    expect(fake.puts).toHaveLength(2);
+  });
+
+  it('retries transient 429 on reads with bounded backoff', async () => {
+    const id = await ready();
+    fake.fail({ product: 'confluence', method: 'GET', status: 429 });
+    fake.fail({ product: 'confluence', method: 'GET', status: 502 });
+    expect((await approve(id)).outcome).toBe('VERIFIED');
+  });
+
+  it('read-back mismatch is reported as PUBLISHED_UNVERIFIED, never VERIFIED', async () => {
+    const id = await ready();
+    const originalPut = fake.confluence.bind(fake);
+    fake.confluence = async (path, init) => {
+      const res = await originalPut(path, init);
+      if (init?.method === 'PUT') fake.page.body = fake.page.body.replace('Idempotency-Key', 'TAMPERED'); // another writer raced us
+      return res;
+    };
+    const r = await approve(id);
+    expect(r.outcome).toBe('PUBLISHED_UNVERIFIED');
+    expect((await repo.getProposal(id))?.status).toBe('PUBLISHED_UNVERIFIED');
+  });
+
+  it('page deleted or hidden before publish → FAILED with NOT_FOUND / FORBIDDEN', async () => {
+    const id = await ready();
+    fake.forbiddenPage = true;
+    const r = await approve(id);
+    expect(r.outcome).toBe('FAILED');
+    expect(r.errorCode).toBe('FORBIDDEN');
+    expect(fake.puts).toHaveLength(0);
+  });
+
+  describe('recovery after an interrupted publish (function killed mid-write)', () => {
+    async function stuck(applyWrite: boolean) {
+      const id = await ready();
+      // Simulate: the publish reached PUBLISHING, (maybe) wrote, then the function died. Lock has expired.
+      const p = (await repo.getProposal(id))!;
+      const approvedAt = NOW().toISOString();
+      await repo.saveProposal({ ...p, status: 'PUBLISHING', approvedBy: 'acct-reviewer', approvedAt });
+      if (applyWrite) {
+        const { applyManagedPatch } = await import('../../src/domain/managedSection');
+        const patch = applyManagedPatch(fake.page.body, { targetSection: p.targetSection, newText: p.newText, issueKey: p.issueKey, approvedAtIso: approvedAt });
+        if (!patch.ok) throw new Error(patch.reason);
+        fake.page = { ...fake.page, body: patch.body, version: fake.page.version + 1 };
+      }
+      return id;
+    }
+
+    it('page unchanged → back to IN_REVIEW, then a normal publish succeeds', async () => {
+      const id = await stuck(false);
+      const r = await approve(id);
+      expect(r.outcome).toBe('FAILED');
+      expect(r.errorCode).toBe('INTERRUPTED');
+      expect((await repo.getProposal(id))?.status).toBe('IN_REVIEW');
+      expect((await approve(id)).outcome).toBe('VERIFIED');
+      expect(fake.puts).toHaveLength(1);
+    });
+
+    it('write had landed → VERIFIED without writing again', async () => {
+      const id = await stuck(true);
+      const r = await approve(id);
+      expect(r.outcome).toBe('VERIFIED');
+      expect(fake.puts).toHaveLength(0);
+    });
+
+    it('page changed by someone else → CONFLICT, no write', async () => {
+      const id = await stuck(false);
+      fake.editPageExternally(fake.page.body + '<p>other</p>');
+      expect((await approve(id)).outcome).toBe('CONFLICT');
+      expect(fake.puts).toHaveLength(0);
+    });
+
+    it('while the lock is held, other approvals get IN_PROGRESS', async () => {
+      const id = await stuck(false);
+      await repo.acquirePublishLock(id, 'someone');
+      expect((await approve(id)).outcome).toBe('IN_PROGRESS');
+    });
+  });
+
+  it('rejected proposals cannot be published', async () => {
+    const id = await ready();
+    expect((await rejectProposal({ repo, now: NOW }, id, 'acct-reviewer', 'Wrong section')).ok).toBe(true);
+    expect((await approve(id)).outcome).toBe('NOT_PUBLISHABLE');
+    expect(fake.puts).toHaveLength(0);
+  });
+
+  it('a page with macros and tables keeps them after publishing', async () => {
+    const id = await ready();
+    await approve(id);
+    expect(fake.page.body).toContain('<ac:structured-macro ac:name="info" ac:schema-version="1" ac:macro-id="a1b2">');
+    expect(fake.page.body).toContain('<table><tbody><tr><th>Method</th>');
+    expect(verifySection(fake.page.body, 'Duplicate request handling', 'POST /v1/payments requires an Idempotency-Key header.\nThe server stores each key for 24 hours. A repeated request with the same key returns the original result and does not create a second charge.\nSynced by DocSync AI from SHOP-105 · reviewed and approved 2026-12-12')).toBe(true);
+  });
+});

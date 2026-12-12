@@ -1,0 +1,40 @@
+# Checkpoint: what is verified and what is not
+
+Updated 2026-12-12. Rule from prompt P0/P8: nothing is listed as passed without terminal output.
+
+## Verified (terminal output observed)
+
+| Item | Evidence |
+|---|---|
+| Forge CLI 16.1.0 on Node 24.22.3, logged in | `forge --version`, `forge whoami` |
+| Developer Space and demo site `one-atlas-gvrc.atlassian.net` (Jira, Confluence, Rovo; expires 2027-03-12) | `forge developer-spaces create`, `forge site provision` |
+| Manifest valid: issue panel, `rovo:agent`, 2 `action`s, trigger, scopes, `app.compatibility` | `forge lint`: *No issues found* |
+| Strict TypeScript compiles | `tsc --noEmit` exit 0 |
+| 70 unit and integration tests pass | `vitest run`: *70 passed (70)* |
+| The tests can fail: disabling the version guard makes the CONFLICT test fail | mutation run: *1 failed / 69 passed* |
+| Deployed to the development environment (v2.1.0), eligible for Runs on Atlassian | `forge deploy` |
+| Installed in Jira (required) **and** Confluence on the demo site as one installation | `forge install list` |
+
+## Covered by automated tests (in-memory Jira/Confluence fake, not the live site)
+
+Happy path append and replace · version-pinned CONFLICT · STALE on deleted or edited cited comment · new evidence needs acknowledgement · simultaneous approvals produce exactly one PUT · PUT 409/403/503 · timeout after a successful PUT resolved by read-back with no second PUT · 429/502 read retry · read-back mismatch gives PUBLISHED_UNVERIFIED · interrupted-publish recovery (three outcomes) · invented and restricted source IDs refused · secrets blocked · injection-flagged sources warned · NO_CHANGE/NEEDS_CONTEXT never publishable · one active proposal per issue+page · wrong page and non-allowlisted space refused · macros and tables preserved · AI text cannot inject markup · trigger dedupe, self and irrelevant-event filtering · manifest gives the agent no write tool.
+
+## Not yet verified on the live site (needs seeded data and a browser session)
+
+| Item | How to verify |
+|---|---|
+| Panel renders on a real issue; `asUser` reads of Jira and Confluence from the Jira context | Seed, open the issue, link the page |
+| The Confluence v2 `PUT` with our payload is accepted; the version increments | Approve a draft and check page history |
+| Confluence keeps the anchor macros so read-back verification matches (real reserialization) | Expect VERIFIED, not PUBLISHED_UNVERIFIED |
+| `rovo.open` opens the DocSync Analyst agent; the agent calls both actions; the payload shape and accountId in the action context match our handler | Click Analyze with Rovo, then `forge logs` |
+| Agent output quality on SHOP-105 (cites 10203/10207, ignores 10201/10204/10206) | Manual review of the saved draft |
+| Jira trigger delivers `avi:jira:commented:issue` with `issue.key` (delivery can lag up to about 3 minutes) | Add a comment, then `forge logs`; the panel shows the "may be out of date" banner |
+| KVS `FAIL_IF_EXISTS` error behaviour in the real runtime | Double-click Approve; the logs show a single PUT |
+
+## Known limitations (by design for the MVP)
+
+- One linked page per issue. No automatic discovery of affected pages.
+- Edits only DocSync-managed sections (appended or replaced). Arbitrary paragraphs elsewhere on the page are never rewritten.
+- The manual-draft form cites selected sources for the whole text, which is coarser than the agent's per-claim citations.
+- Restricted comments are excluded from evidence entirely, even when the reviewer can see them.
+- The space allowlist is an environment variable, not an admin UI.

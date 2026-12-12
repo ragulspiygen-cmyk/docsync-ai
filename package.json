@@ -1,0 +1,32 @@
+{
+  "name": "docsync-ai",
+  "version": "0.1.0",
+  "main": "index.js",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc -p . --noEmit",
+    "test": "vitest run",
+    "lint": "forge lint",
+    "check": "npm run typecheck && npm test && forge lint"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^18.3.32",
+    "eslint": "^8.56.0",
+    "eslint-plugin-react-hooks": "^4.6.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
+  },
+  "dependencies": {
+    "@forge/api": "^8.6.0",
+    "@forge/bridge": "7.5.0-next.7",
+    "@forge/kvs": "^2.1.4",
+    "@forge/react": "12.6.1-next.2",
+    "@forge/resolver": "2.0.2",
+    "react": "^18.2.0",
+    "zod": "^4.6.7"
+  },
+  "description": "DocSync AI: evidence-verified Jira to Confluence documentation sync (Forge app for Codegeist 2026)"
+}
