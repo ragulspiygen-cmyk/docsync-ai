@@ -15,6 +15,8 @@ export interface ConfluencePage {
   body: string;
   bodyHash: string;
   webUrl: string | null;
+  /** Site Confluence base, e.g. https://site.atlassian.net/wiki. */
+  siteBase: string | null;
 }
 
 interface RawPage {
@@ -48,6 +50,7 @@ function toPage(raw: RawPage): ConfluencePage {
     body,
     bodyHash: sha256(body),
     webUrl: raw._links?.webui ? base + raw._links.webui : null,
+    siteBase: base || null,
   };
 }
 

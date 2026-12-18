@@ -136,6 +136,7 @@ export async function saveDraft(payload: ActionPayload, context?: { principal?: 
       status: p.status,
       decision: p.decision,
       systemWarnings: p.systemWarnings,
+      pageNotice: result.pageNotice,
       message: result.message,
     };
   } catch (err) {

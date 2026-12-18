@@ -1,6 +1,7 @@
 /**
- * Backend resolvers for the Jira issue panel. These run only when invoked from
- * the app's own UI via @forge/bridge invoke(), with the signed-in user's context.
+ * Backend resolvers for the app's own UI (the Jira issue panel and the
+ * Confluence page banner). They run only when invoked via @forge/bridge
+ * invoke(), with the signed-in user's context.
  *
  * The issue key always comes from the Forge-provided extension context, never
  * from the payload, so a UI call cannot act on a different issue.
@@ -8,7 +9,7 @@
 import Resolver from '@forge/resolver';
 import { randomUUID } from 'node:crypto';
 import { AGENT_KEY, AGENT_NAME, isSpaceAllowed, loadConfig } from '../config';
-import { parsePageRef } from '../lib/ids';
+import { isPageId } from '../lib/ids';
 import { forgeStore } from '../storage/forgeKvs';
 import { Repository } from '../storage/repository';
 import { getPage } from '../services/confluence';
@@ -16,11 +17,13 @@ import { createDraft, loadContext } from '../services/drafting';
 import { userHttp } from '../services/forgeHttp';
 import { ApiError, describeApiError } from '../services/http';
 import { getIssueSummary } from '../services/jira';
+import { linkIssuePage, unlinkIssuePage } from '../services/linking';
+import { loadNoticeView, readPageNotice, type NoticeState } from '../services/pageNotice';
 import { approveAndPublish, rejectProposal } from '../services/publisher';
 
 interface ResolverContext {
   accountId?: string;
-  extension?: { issue?: { key?: string; id?: string } };
+  extension?: { issue?: { key?: string; id?: string }; content?: { id?: string | number } };
 }
 
 const resolver = new Resolver();
@@ -38,6 +41,10 @@ function actorFrom(context: ResolverContext): string {
 
 function repo() {
   return new Repository(forgeStore);
+}
+
+function linkDeps() {
+  return { http: userHttp(), repo: repo(), config: loadConfig(), now: () => new Date() };
 }
 
 /** Converts known API errors into a UI-friendly result instead of a crash. */
@@ -68,13 +75,18 @@ resolver.define('getPanelState', async ({ context }) =>
 
     let page: { id: string; title: string; version: number; spaceId: string; webUrl: string | null; allowed: boolean } | null = null;
     let pageError: string | null = null;
+    // What Confluence readers currently see for this issue: a state, 'NONE', or 'UNKNOWN' if unreadable.
+    let pageNotice: NoticeState | 'NONE' | 'UNKNOWN' = 'NONE';
     if (mapping) {
-      try {
-        const p = await getPage(http, mapping.pageId);
+      const [pageResult, noticeResult] = await Promise.allSettled([getPage(http, mapping.pageId), readPageNotice(http, mapping.pageId)]);
+      if (pageResult.status === 'fulfilled') {
+        const p = pageResult.value;
         page = { id: p.id, title: p.title, version: p.version, spaceId: p.spaceId, webUrl: p.webUrl, allowed: isSpaceAllowed(config, p.spaceId) };
-      } catch (err) {
+      } else {
+        const err = pageResult.reason;
         pageError = err instanceof ApiError ? describeApiError(err) : 'Could not read the linked page.';
       }
+      pageNotice = noticeResult.status === 'fulfilled' ? (noticeResult.value.find((n) => n.issueKey === issueKey)?.state ?? 'NONE') : 'UNKNOWN';
     }
 
     return {
@@ -83,6 +95,7 @@ resolver.define('getPanelState', async ({ context }) =>
       mapping: mapping ?? null,
       page,
       pageError,
+      pageNotice,
       proposals: proposals.slice(0, 10),
       candidate: candidate ?? null,
       audit: audit.slice(0, 20),
@@ -95,32 +108,15 @@ resolver.define('getPanelState', async ({ context }) =>
 resolver.define('linkPage', async ({ payload, context }) =>
   guarded(async () => {
     const ctx = context as ResolverContext;
-    const issueKey = issueKeyFrom(ctx);
-    const actor = actorFrom(ctx);
-    const pageId = parsePageRef(String((payload as { pageRef?: unknown }).pageRef ?? ''));
-    if (!pageId) return { ok: false, error: 'Enter a numeric Confluence page ID or paste the page URL.' };
-    // Read as the user: proves the page exists and that this user can see it (FR-02).
-    const page = await getPage(userHttp(), pageId);
-    const config = loadConfig();
-    if (!isSpaceAllowed(config, page.spaceId)) {
-      return { ok: false, error: `That page is in space ${page.spaceId}, which is not in the DocSync AI allowlist.` };
-    }
-    const r = repo();
-    await r.saveMapping({ issueKey, pageId: page.id, pageTitle: page.title, spaceId: page.spaceId, linkedBy: actor, linkedAt: new Date().toISOString() });
-    await r.appendAudit({ at: new Date().toISOString(), action: 'PAGE_LINKED', actor, issueKey, pageId: page.id, fromVersion: page.version, outcome: 'linked' });
-    return { ok: true, page: { id: page.id, title: page.title, version: page.version } };
+    const pageRef = String((payload as { pageRef?: unknown }).pageRef ?? '');
+    return linkIssuePage(linkDeps(), issueKeyFrom(ctx), actorFrom(ctx), pageRef);
   }),
 );
 
 resolver.define('unlinkPage', async ({ context }) =>
   guarded(async () => {
     const ctx = context as ResolverContext;
-    const issueKey = issueKeyFrom(ctx);
-    const r = repo();
-    const mapping = await r.getMapping(issueKey);
-    await r.deleteMapping(issueKey);
-    await r.appendAudit({ at: new Date().toISOString(), action: 'PAGE_UNLINKED', actor: actorFrom(ctx), issueKey, pageId: mapping?.pageId, outcome: 'unlinked' });
-    return { ok: true };
+    return unlinkIssuePage(linkDeps(), issueKeyFrom(ctx), actorFrom(ctx));
   }),
 );
 
@@ -182,7 +178,21 @@ resolver.define('rejectProposal', async ({ payload, context }) =>
     const r = repo();
     const proposal = p.proposalId ? await r.getProposal(p.proposalId) : undefined;
     if (!proposal || proposal.issueKey !== issueKey) return { ok: false, message: 'Proposal not found for this issue.' };
-    return rejectProposal({ repo: r, now: () => new Date() }, proposal.proposalId, actorFrom(ctx), String(p.reason ?? '').trim() || 'No reason given');
+    return rejectProposal({ repo: r, now: () => new Date(), http: userHttp() }, proposal.proposalId, actorFrom(ctx), String(p.reason ?? '').trim() || 'No reason given');
+  }),
+);
+
+/**
+ * Confluence page banner: pending DocSync notices for the page being viewed.
+ * The page ID comes from the Confluence extension context; everything is read
+ * as the viewer, so Confluence decides whether they may see the page at all.
+ */
+resolver.define('getPageNotice', async ({ payload, context }) =>
+  guarded(async () => {
+    const ctx = context as ResolverContext;
+    const pageId = String(ctx.extension?.content?.id ?? (payload as { pageId?: unknown })?.pageId ?? '');
+    if (!isPageId(pageId)) return { ok: false, error: 'DocSync AI notices are shown on Confluence pages only.' };
+    return { ok: true, notices: await loadNoticeView(userHttp(), pageId) };
   }),
 );
 

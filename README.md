@@ -29,7 +29,8 @@ When a Jira work item changes how a system behaves, the Confluence page that doc
 | Timeout after a write | Writes are never blindly retried. The read-back decides whether the write landed. |
 | Secrets in documentation | Credential patterns block the draft. |
 | Wrong page or space | Drafts must target the page linked by a human. An optional space allowlist is set with `DOCSYNC_ALLOWED_SPACE_IDS`. |
-| Permission bypass | All reads and writes use `asUser()`, so Jira and Confluence enforce the user's own permissions. |
+| Permission bypass | All reads and writes use `asUser()`, so Jira and Confluence enforce the user's own permissions. Linking or unlinking a page also requires Jira's *Edit work items* permission on the issue (`src/services/linking.ts`). |
+| Self-approval | Optional separation of duties: with `DOCSYNC_REQUIRE_SEPARATE_APPROVER=true`, the person who created a draft cannot publish it. |
 
 ## Architecture
 
@@ -74,6 +75,7 @@ manifest.yml                 issue panel, rovo:agent, 2 actions, trigger, scopes
 src/index.ts                 Forge function entry points
 src/frontend/index.tsx       Jira issue panel (UI Kit)
 src/resolvers/index.ts       panel backend: link page, evidence, manual draft, approve, reject
+src/services/linking.ts      link/unlink with edit-permission check; retires drafts of an unlinked page
 src/actions/rovoTools.ts     Rovo tools: readContext, saveDraft (no write path)
 src/triggers/onIssueChange.ts  idempotent change detection
 src/services/                jira.ts, confluence.ts, drafting.ts (validation gate), publisher.ts

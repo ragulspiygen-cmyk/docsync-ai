@@ -16,7 +16,7 @@ export interface HttpResponse {
 }
 
 export interface RequestInitLite {
-  method?: 'GET' | 'PUT' | 'POST';
+  method?: 'GET' | 'PUT' | 'POST' | 'DELETE';
   body?: string;
   headers?: Record<string, string>;
 }

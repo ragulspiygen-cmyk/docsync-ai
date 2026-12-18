@@ -9,6 +9,16 @@ modules:
       title: DocSync AI
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
 
+  # ── Confluence page banner: "an update from SHOP-105 is pending review" ──
+  # Reads the DocSync notice property on the page being viewed. Shows nothing
+  # when no linked issue has a pending documentation update.
+  confluence:pageBanner:
+    - key: docsync-page-banner
+      resource: banner
+      render: native
+      resolver:
+        function: resolver
+
   # ── Rovo agent: reasons over evidence, can only READ and SAVE DRAFTS ─────
   rovo:agent:
     - key: docsync-analyst
@@ -41,8 +51,9 @@ modules:
            - Put any doubt in warnings (one per line).
         5. Call save-docsync-draft with: issueKey, pageId, decision, reason, targetSection, newText, claims (JSON array string like [{"text":"...","sourceIds":["jira-comment:10021"]}]), warnings, and pageVersion + sourceFingerprint copied exactly from the binding object of read-docsync-context.
         6. If save-docsync-draft returns ok=false, fix the listed errors and try again at most twice. If it still fails, report the errors.
-        7. Finish with a short summary: decision, target section, key cited sources, warnings, and this sentence: "Open the DocSync AI panel on this issue to review and approve. Nothing has been published."
+        7. Finish with a short summary: decision, target section, key cited sources and warnings. If pageNotice is "updated", say that readers of the Confluence page now see that an update is pending review; if it is "failed", say the page notice could not be set. End with this sentence: "Open the DocSync AI panel on this issue to review and approve. Nothing has been published."
       conversationStarters:
+        - This issue is resolved. Does its Confluence page need an update?
         - Check if this issue needs a docs update
         - Draft a Confluence update for this issue
         - What evidence supports a docs change here?
@@ -148,6 +159,8 @@ modules:
 resources:
   - key: main
     path: src/frontend/index.tsx
+  - key: banner
+    path: src/frontend/banner.tsx
 
 permissions:
   scopes:

@@ -39,10 +39,29 @@ describe('manifest safety', () => {
   });
 });
 
+describe('Confluence page banner', () => {
+  it('is a UI Kit page banner backed by the same resolver', () => {
+    const [banner] = manifest.modules['confluence:pageBanner'];
+    expect(banner).toMatchObject({ key: 'docsync-page-banner', resource: 'banner', render: 'native', resolver: { function: 'resolver' } });
+    const resource = manifest.resources.find((r: { key: string }) => r.key === 'banner');
+    expect(resource.path).toBe('src/frontend/banner.tsx');
+  });
+
+  it('adds no scope and no agent tool', () => {
+    expect(manifest.modules['rovo:agent'][0].actions).toHaveLength(2);
+    expect(manifest.permissions.scopes).toHaveLength(4);
+  });
+});
+
 describe('action handlers expose no write path', () => {
   it('rovoTools does not import the publisher or the Confluence writer', () => {
     const src = readFileSync(new URL('../../src/actions/rovoTools.ts', import.meta.url), 'utf8');
     expect(src).not.toMatch(/publisher/);
     expect(src).not.toMatch(/putPage/);
+  });
+
+  it('the page notice module cannot write page content', () => {
+    const src = readFileSync(new URL('../../src/services/pageNotice.ts', import.meta.url), 'utf8');
+    expect(src).not.toMatch(/putPage|body-format|representation/);
   });
 });

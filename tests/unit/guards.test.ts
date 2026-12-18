@@ -13,6 +13,15 @@ describe('secret detection', () => {
   it('does not flag ordinary documentation', () => {
     expect(findSecrets('The server validates an Idempotency-Key header for 24 hours.')).toEqual([]);
   });
+  it('does not treat plain words after "password:" or "api_key=" as secrets', () => {
+    expect(findSecrets('Password: required for every merchant account.')).toEqual([]);
+    expect(findSecrets('Set api_key=configured in the dashboard, then rotate the secret: monthly.')).toEqual([]);
+    expect(findSecrets('access_token: <your-token-here>')).toEqual([]);
+  });
+  it('still flags credential-like values', () => {
+    expect(findSecrets('password=Winter2026!')).toContain('generic secret assignment');
+    expect(findSecrets('api_key: sk_live_abcdefghijklmnopqrstu')).toContain('generic secret assignment');
+  });
 });
 
 describe('unsupported token tripwire', () => {

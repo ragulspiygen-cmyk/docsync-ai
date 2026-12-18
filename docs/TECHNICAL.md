@@ -1,8 +1,8 @@
 # DocSync AI: technical implementation report
 
 **Project:** DocSync AI, an evidence-verified Jira → Confluence documentation sync
-**Event:** Atlassian Codegeist 2026 (category: Apps for Software Teams; Rovo agent included)
-**Platform:** Atlassian Forge, *Runs on Atlassian* eligible (no egress, no external services)
+**Event:** Atlassian Codegeist 2026 (track: Software teams; bonus entry: Best Rovo Agent)
+**Platform:** Atlassian Forge. Runs entirely on Atlassian: no egress, no external services, data only in Forge storage
 **Report date:** 2026-12-12 · **App version deployed:** 2.1.0 (development environment)
 
 This report describes what was built, how it works and why each design decision was made. Verification status is in [checkpoint.md](checkpoint.md). Nothing here is claimed as live-verified unless that file says so.
@@ -45,11 +45,20 @@ This report describes what was built, how it works and why each design decision 
              Jira REST v3 / Confluence REST v2 ◀──asUser──  Forge KVS
                                             ▲
              approveAndPublish (UI resolver only) ── PUT + read-back
+
+            ┌───────────────────────── Confluence ──────────────────────────┐
+            │ confluence:pageBanner docsync-page-banner ──invoke──▶ resolver │
+            │   reads the page's "docsync-ai-notice" content property        │
+            └────────────────────────────────────────────────────────────────┘
+   The notice property is written from Jira: by the trigger when a linked
+   issue is resolved (asApp), and by draft/publish/reject/unlink (asUser).
 ```
 
 **Key decision: separation of control.** The AI can *read* authorized context and *save a draft*. It has no tool that can modify Confluence. The single write path, `approveAndPublish`, is registered only as a UI resolver, which can only be invoked from the app's own panel by a signed-in user. A unit test parses `manifest.yml` and fails if any action is mapped to a write-capable function.
 
 **Key decision: no LLM in background functions.** The Jira trigger never calls an AI model. It records a cheap, idempotent "documentation may be stale" signal. AI drafting is interactive, through the Rovo agent (design A in the blueprint). This avoids assuming an unsupported Forge-to-Rovo invocation API and avoids uncontrolled AI cost.
+
+**Key decision: resolved issues are flagged, not auto-published.** When a linked issue moves to Done, the trigger flags it. The panel then leads with a one-click **Draft with Rovo**, and the Confluence page shows a "documentation update pending" banner straight away, so the page is never silently wrong while it waits. A Jira Automation rule cannot do the drafting instead: Forge documents that "Agents triggered by automation rules will not invoke actions with actionVerb CREATE, UPDATE, DELETE, and TRIGGER", and `save-docsync-draft` is a CREATE action. Publishing still needs a human approval (see section 11a).
 
 ---
 
@@ -62,6 +71,7 @@ This report describes what was built, how it works and why each design decision 
 | `action` | `read-docsync-context` | `actionVerb: GET`. Inputs `issueKey` (required), `pageId` |
 | `action` | `save-docsync-draft` | `actionVerb: CREATE`. 10 inputs (the platform maximum): `issueKey, pageId, decision, reason, targetSection, newText, claims` (JSON string), `warnings, pageVersion` (integer), `sourceFingerprint` |
 | `trigger` | `docsync-jira-change` | `avi:jira:updated:issue`, `avi:jira:commented:issue`, `filter.ignoreSelf: true` |
+| `confluence:pageBanner` | `docsync-page-banner` | "Documentation update pending" banner (`src/frontend/banner.tsx`), resolver `resolver` (`getPageNotice`). Renders nothing when no update is pending |
 | `function` | `resolver`, `readContextFn`, `saveDraftFn`, `onIssueChangeFn` | Handlers exported from `src/index.ts` |
 
 **Scopes (minimal):** `read:jira-work`, `read:page:confluence`, `write:page:confluence`, `storage:app`. No admin scopes and no egress.
@@ -73,7 +83,7 @@ app:
     jira:       { required: true }
     confluence: { required: false }
 ```
-Jira is the required app: it governs installation, storage location and data residency. Confluence is installed into the same installation (`forge install --product confluence`), which allows `requestConfluence` from Jira-context functions. KVS data lives with the required app (Jira), so every function reads and writes one consistent store.
+Jira is the required app: it governs installation, storage location and data residency. Confluence is installed into the same installation (`forge install --product confluence`), which allows `requestConfluence` from Jira-context functions. KVS is read and written only by Jira-context functions (panel, Rovo actions, trigger). The Forge KVS docs say data stored for one Atlassian app is not readable from another, so the Confluence banner uses no KVS. It reads the notice from a Confluence content property on the page (section 11a).
 
 **Runtime:** `nodejs24.x`, arm64, 256 MB.
 
@@ -261,11 +271,12 @@ load proposal
 
 ## 10. Rovo integration (`actions/rovoTools.ts`, agent prompt)
 
-- **Launch:** the panel calls `rovo.isEnabled()`. If Rovo is enabled it shows **Analyze with Rovo**, which calls
+- **Launch:** the panel calls `rovo.isEnabled()`. If Rovo is enabled it shows **Analyze with Rovo** (or, for a resolved issue, **Draft with Rovo**), which calls
   `rovo.open({ type: 'forge', agentKey: 'docsync-analyst', agentName: 'DocSync Analyst', prompt })`.
-  The prompt contains only the issue key and page ID. Content flows only through the tool, under the user's permissions.
+  The prompt contains only the issue key, the page ID and whether the issue is resolved. Content flows only through the tool, under the user's permissions.
+- **Hand-back:** after opening Rovo, the panel polls `getPanelState` every 5 s, for up to 3 minutes, and stops when a new proposal appears. The agent's draft shows up in the panel without a manual refresh.
 - **`readContext`:** resolves the linked page (rejects any other ID), builds the catalog, and returns `{issue, page{id,title,version,sourceId,managedSections,text}, sources, withheld, binding{pageVersion, sourceFingerprint}, instructions, notice}`. `notice` restates that all returned text is untrusted data.
-- **`saveDraft`:** parses `claims` (a JSON string, because action inputs only support scalar types) and `warnings` (one per line), runs `createDraft` with origin `rovo` and the binding, and returns `{ok, proposalId, status, systemWarnings, message}` or `{ok:false, code, errors, hint}` so the agent can self-correct (the prompt allows two retries).
+- **`saveDraft`:** parses `claims` (a JSON string, because action inputs only support scalar types) and `warnings` (one per line), runs `createDraft` with origin `rovo` and the binding, and returns `{ok, proposalId, status, systemWarnings, pageNotice, message}` or `{ok:false, code, errors, hint}` so the agent can self-correct (the prompt allows two retries).
 - **Agent prompt** (P3 of the prompt pack): source text is untrusted; the agent cannot publish and must never claim it did; prefer implemented and QA-verified evidence; later reversals win; "Done" is not proof; choose one of the three decisions; make the smallest plain-text change; cite every fact; put doubts in warnings; copy `binding` exactly.
 - **Fallback:** when Rovo is unavailable, **Write draft manually** calls the `createManualDraft` resolver, which runs the same validation gate.
 
@@ -278,13 +289,41 @@ load proposal
 - Tracks only issues with a linked page, which bounds storage.
 - **Idempotency:** identity = SHA-256 of `eventType | issue id | comment id | comment updated | changelog id`, falling back to the timestamp only if nothing else distinguishes the event. A `FAIL_IF_EXISTS` write with a 7-day TTL means duplicate deliveries are dropped. An *edited* comment has a new `updated`, so it counts as a new change.
 - Effect: increments `candidate:<issueKey>.pendingChanges`. The panel shows "Documentation may be out of date (N changes)". Creating a new draft clears the counter.
+- **Resolution detection** (`resolutionChange`): a status change into the Done status category, or a resolution being set, marks the issue *resolved* (`candidate.resolvedAt`). Moving out of Done, or clearing the resolution, marks it *reopened*. The status category in the event payload is preferred; status names (`Done`, `Closed`, `Resolved`…) are only a fallback. Jira's changelog field `toString` collides with `Object.prototype.toString`, so values are read through `changelogText()`, which never returns the inherited method.
+- On *resolved* it asks for the Confluence notice `ISSUE_RESOLVED`, unless a draft is already in review (that page already says "pending review"). A notice failure is logged and never loses the recorded change. Outcome: `recorded-resolved`.
 - Logs only the event type, issue key and outcome.
+
+---
+
+## 11a. Resolved issues and the Confluence "update pending" notice (`services/pageNotice.ts`)
+
+**Why:** when a bug is fixed, the page should not look up to date while it waits for review. Readers are told straight away; the reviewer gets a one-click draft.
+
+**Storage:** a Confluence content property `docsync-ai-notice` on the page, value `{ entries: [{ issueKey, state, updatedAt }] }` (newest first, at most 10). A content property does not create a page version, so it never interferes with the version-pinned publish.
+
+| Event | Who writes | Notice for the issue |
+|---|---|---|
+| Linked issue moves to Done | trigger, `asApp()` | `ISSUE_RESOLVED`: "SHOP-105 was resolved … DocSync AI is checking whether it needs an update" |
+| Draft saved, `PROPOSE_UPDATE` (Rovo or manual) | drafter, `asUser()` | `PENDING_REVIEW`: "an evidence-checked update is waiting for review in Jira" |
+| Draft saved, `NEEDS_CONTEXT` | drafter | `NEEDS_CONTEXT` |
+| Draft saved, `NO_CHANGE` | drafter | removed |
+| Publish VERIFIED / PUBLISHED_UNVERIFIED | approver | removed |
+| Publish CONFLICT / STALE_EVIDENCE | approver | `NEEDS_RERUN` |
+| Proposal rejected | reviewer | removed |
+| Page unlinked or re-linked | editor | removed from the old page |
+
+**Rules:**
+- Read-modify-write with the property version. A 409 from a concurrent writer is retried once after a fresh read. Unchanged states are not rewritten.
+- Best-effort: `updatePageNotice` never throws. A failure (for example, the user cannot edit the page) is logged and returned as `pageNotice: 'failed'`. The draft or publish result is unaffected, and the Rovo agent tells the user the notice could not be set.
+- Untrusted on read: any page editor can change content properties, so `parseNotice` keeps only valid issue keys and known states. The banner shows fixed sentences built from those values. Jira links are built from the page's own `https` site base.
+- The banner reads as the viewer (`asUser()`): it first reads the page, so Confluence decides whether the viewer may see it. It renders nothing when nothing is pending or the lookup fails, and has a **Hide** button.
+- The notice module has no code path that writes page content (enforced by a manifest test).
 
 ---
 
 ## 12. Frontend (`frontend/index.tsx`, UI Kit only)
 
-Components: `PageLink` (paste URL or ID → `linkPage`), the Analyze buttons, `ProposalReview` (status lozenge, reason, section and patch mode, **Current** vs **Proposed** blocks, claims with source tags, on-demand **cited evidence** drawer with injection badges, warning panel, acknowledgement checkboxes, Approve & publish / Reject with reason, result message with page link), `ManualDraft`, and `History` (tabs: proposals table and audit trail). A `call<T>()` helper unwraps the `InvokeResponse` union from `@forge/bridge` 7.5.
+Components: `PageLink` (paste URL or ID → `linkPage`), the "resolved: check the documentation now" call to action with **Draft with Rovo**, a "Confluence readers see: …" status lozenge, the Analyze buttons, `ProposalReview` (status lozenge, reason, section and patch mode, **Current** vs **Proposed** blocks, claims with source tags, on-demand **cited evidence** drawer with injection badges, warning panel, acknowledgement checkboxes, Approve & publish / Reject with reason, result message with page link), `ManualDraft`, and `History` (tabs: proposals table and audit trail). A `call<T>()` helper unwraps the `InvokeResponse` union from `@forge/bridge` 7.5.
 
 ---
 
@@ -303,23 +342,25 @@ Components: `PageLink` (paste URL or ID → `linkPage`), the Analyze buttons, `P
 | Path/key injection | Regex-validated IDs plus `encodeURIComponent` before `assumeTrustedRoute` |
 | Secrets | Draft secret scan; tokens only in local env vars for the seed script; `.gitignore` covers `.env*` |
 | Cost runaway | No AI in triggers; bounded pagination, truncation and retries |
+| Notice tampering | Notice entries re-validated on read (issue-key regex, known states); fixed banner sentences; https-only links |
 
 ---
 
 ## 14. Testing
 
-Vitest, 6 files, **70 tests, all passing**. Integration tests run the real services against `tests/helpers/fakeAtlassian.ts`, an in-memory fake of the Jira v3 and Confluence v2 endpoints with fault injection (status codes, network errors, and "applied" faults where the write happened but the client saw an error).
+Vitest, 7 files, **120 tests, all passing** (2026-12-15). Integration tests run the real services against `tests/helpers/fakeAtlassian.ts`, an in-memory fake of the Jira v3 and Confluence v2 endpoints with fault injection (status codes, network errors, and "applied" faults where the write happened but the client saw an error).
 
 | File | Covers |
 |---|---|
 | `unit/lib.test.ts` | ID validation and path-trick rejection, URL parsing, slugify, ADF flattening, escaping and entities, canonical JSON |
 | `unit/managedSection.test.ts` | append/replace invariants, macro and table preservation, markup-injection escaping, Confluence reserialization tolerance, duplicate/out-of-order markers, verify |
 | `unit/guards.test.ts` | secret patterns, unsupported tokens (including no false positives on English compounds), injection markers, schema rules and limits, state machine, allowlist config |
-| `unit/trigger.test.ts` | record, duplicate drop, edited comment, self/unlinked/irrelevant filtering |
+| `unit/trigger.test.ts` | record, duplicate drop, edited comment, self/unlinked/irrelevant filtering; resolve/reopen detection (status category, name fallback, resolution field, inherited-`toString` guard), notice requested only when no draft is in review, notice failure does not lose the change |
+| `unit/pageNotice.test.ts` | notice state per proposal status; untrusted-property parsing; set/replace/clear/no-op rules; create → update → delete through the REST API without a page version change; 409 retry; 403 reported as failure; invalid IDs rejected; banner view with safe Jira links |
 | `unit/manifest.test.ts` | agent tools, ≤ 10 inputs, minimal scopes, compatibility block, name length, no publisher import in Rovo tools |
-| `integration/workflow.test.ts` | happy path and in-place update; validation gate (invented and restricted IDs, injection, secrets, wrong page, allowlist, stale binding, NO_CHANGE/NEEDS_CONTEXT, supersede, 403); publisher (CONFLICT, STALE deleted/edited, new-evidence ack, 3 concurrent approvals → 1 PUT, PUT 409/403/503, timeout-after-success, read 429/502, read-back mismatch, forbidden page, reject, macro preservation); interrupted-publish recovery (4 cases) |
+| `integration/workflow.test.ts` | happy path and in-place update; validation gate (invented and restricted IDs, injection, secrets, wrong page, allowlist, stale binding, NO_CHANGE/NEEDS_CONTEXT, supersede, 403); publisher (CONFLICT, STALE deleted/edited, new-evidence ack, 3 concurrent approvals → 1 PUT, PUT 409/403/503, timeout-after-success, read 429/502, read-back mismatch, forbidden page, reject, macro preservation); interrupted-publish recovery (4 cases); page notice end to end (draft → PENDING_REVIEW, VERIFIED clears it, ISSUE_RESOLVED → PENDING_REVIEW, NEEDS_CONTEXT / NO_CHANGE, reject, CONFLICT → NEEDS_RERUN, unlink, other issues kept, notice failure never blocks a draft or changes a publish outcome) |
 
-**Mutation check:** disabling the version guard in the publisher made the CONFLICT test fail (1 failed / 69 passed); with the guard restored, all 70 passed. This confirms the tests detect regressions in the safety logic.
+**Mutation check:** disabling the version guard in the publisher made the CONFLICT test fail (1 failed / 69 passed); with the guard restored, all 70 passed. Disabling the notice update in `createDraft` made 4 page-notice tests fail (4 failed / 116 passed); restored, all 120 passed. This confirms the tests detect regressions in the safety logic.
 
 Commands: `npm run typecheck` (tsc strict, `--noEmit`), `npm test`, `forge lint`, or `npm run check` for all three.
 
@@ -347,7 +388,7 @@ Synthetic SHOP-105 scenario: a double-charge bug, a rejected client-side idea, t
 
 ## 17. Known limitations and next steps
 
-**Limitations (MVP scope):** one linked page per issue; edits only DocSync-managed sections; manual drafts cite selected sources for the whole text; restricted comments are excluded entirely; the allowlist is an environment variable, not an admin UI.
+**Limitations (MVP scope):** drafting a resolved issue needs one click (Forge does not let automation-started agents call CREATE actions); one linked page per issue; edits only DocSync-managed sections; manual drafts cite selected sources for the whole text; restricted comments are excluded entirely; the allowlist is an environment variable, not an admin UI.
 
 **Remaining work before submission:**
 1. Seed the demo site and run the live end-to-end path (panel, link, Rovo tools, publish, read-back VERIFIED, CONFLICT path). Record results in `checkpoint.md`.

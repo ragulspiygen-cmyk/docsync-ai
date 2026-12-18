@@ -23,6 +23,7 @@ import type { AuditAction, Repository } from '../storage/repository';
 import { getPage, putPage, type ConfluencePage } from './confluence';
 import { ApiError, describeApiError, type ProductHttp, type Sleep } from './http';
 import { loadIssueEvidence } from './jira';
+import { syncNoticeForProposal } from './pageNotice';
 
 export interface PublishDeps {
   http: ProductHttp;
@@ -81,10 +82,16 @@ export async function approveAndPublish(deps: PublishDeps, req: PublishRequest):
       return await recoverInterruptedPublish(deps, req, proposal);
     } finally {
       await deps.repo.releasePublishLock(proposal.proposalId);
+      await refreshNotice(deps, proposal.proposalId, proposal.status);
     }
   }
   if (proposal.status !== 'IN_REVIEW' || proposal.decision !== 'PROPOSE_UPDATE') {
     return { outcome: 'NOT_PUBLISHABLE', message: `Proposal is ${proposal.status} and cannot be published.` };
+  }
+
+  // Optional separation of duties: whoever created the draft cannot approve it.
+  if (deps.config.requireSeparateApprover && proposal.createdBy === req.actor) {
+    return { outcome: 'NOT_ALLOWED', message: 'This site requires a different person to approve a draft than the one who created it. Ask a teammate to review and publish.' };
   }
 
   const hasWarnings = proposal.warnings.length + proposal.systemWarnings.length > 0;
@@ -101,6 +108,21 @@ export async function approveAndPublish(deps: PublishDeps, req: PublishRequest):
     return await publishLocked(deps, req, proposal);
   } finally {
     await deps.repo.releasePublishLock(proposal.proposalId);
+    await refreshNotice(deps, proposal.proposalId, proposal.status);
+  }
+}
+
+/**
+ * After a publish attempt, update the Confluence notice when the proposal's
+ * status changed: VERIFIED clears it, CONFLICT/STALE asks for a re-run.
+ * Runs after the lock is released and never changes the publish outcome.
+ */
+async function refreshNotice(deps: PublishDeps, proposalId: string, statusBefore: ProposalStatus): Promise<void> {
+  try {
+    const after = await deps.repo.getProposal(proposalId);
+    if (after && after.status !== statusBefore) await syncNoticeForProposal(deps.http, after, deps.now);
+  } catch (err) {
+    console.warn('[docsync] page notice refresh failed', (err as Error).message);
   }
 }
 
@@ -275,8 +297,13 @@ async function recoverInterruptedPublish(deps: PublishDeps, req: PublishRequest,
   return { outcome: 'CONFLICT', message: `A previous publish was interrupted and the page is now version ${page.version}. Check the page and re-run the analysis.` };
 }
 
-/** Human rejection of an IN_REVIEW or INFO proposal. */
-export async function rejectProposal(deps: Pick<PublishDeps, 'repo' | 'now'>, proposalId: string, actor: string, reason: string): Promise<{ ok: boolean; message: string }> {
+/** Human rejection of an IN_REVIEW proposal. INFO outcomes are never publishable and are simply superseded by the next draft. */
+export async function rejectProposal(
+  deps: Pick<PublishDeps, 'repo' | 'now'> & { http?: ProductHttp },
+  proposalId: string,
+  actor: string,
+  reason: string,
+): Promise<{ ok: boolean; message: string }> {
   const proposal = await deps.repo.getProposal(proposalId);
   if (!proposal) return { ok: false, message: 'Proposal not found.' };
   if (proposal.status !== 'IN_REVIEW') return { ok: false, message: `Proposal is ${proposal.status}; only proposals in review can be rejected.` };
@@ -284,5 +311,7 @@ export async function rejectProposal(deps: Pick<PublishDeps, 'repo' | 'now'>, pr
   await deps.repo.saveProposal({ ...proposal, status: 'REJECTED', rejectedBy: actor, rejectReason: reason.slice(0, 500), updatedAt: nowIso });
   await deps.repo.clearActiveId(proposal.issueKey, proposal.pageId);
   await deps.repo.appendAudit({ at: nowIso, action: 'PROPOSAL_REJECTED', actor, issueKey: proposal.issueKey, pageId: proposal.pageId, proposalId, outcome: 'rejected' });
-  return { ok: true, message: 'Proposal rejected. Nothing was changed in Confluence.' };
+  // The reviewer decided the page needs no change from this draft: clear the "pending" notice.
+  if (deps.http) await syncNoticeForProposal(deps.http, { ...proposal, status: 'REJECTED' }, deps.now);
+  return { ok: true, message: 'Proposal rejected. The page content was not changed.' };
 }

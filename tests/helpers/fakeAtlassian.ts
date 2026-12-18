@@ -13,7 +13,7 @@ type Json = Record<string, any>;
 
 interface Fault {
   product: 'jira' | 'confluence';
-  method: 'GET' | 'PUT';
+  method: 'GET' | 'PUT' | 'POST' | 'DELETE';
   match?: RegExp;
   status: number; // 0 = network error (throws)
   applied?: boolean;
@@ -36,11 +36,28 @@ export class FakeAtlassian implements ProductHttp {
   changelog: Json[] = structuredClone(fixture.changelog);
   page: { id: string; title: string; spaceId: string; status: string; version: number; body: string } = structuredClone(fixture.page);
   forbiddenPage = false;
+  /** Page content properties (the DocSync notice lives here). Writing them never bumps the page version. */
+  properties = new Map<string, { id: string; key: string; value: unknown; version: number }>();
+  /** The caller may read the page but not change its properties (no edit permission). */
+  forbiddenPropertyWrites = false;
+  private nextPropertyId = 900;
+  /** Whether the calling user holds EDIT_ISSUES on the issue. */
+  canEditIssue = true;
   faults: Fault[] = [];
   calls: Array<{ product: string; method: string; path: string; body?: string }> = [];
 
+  /** Writes to page content only; notice-property writes are counted separately. */
   get puts() {
-    return this.calls.filter((c) => c.method === 'PUT');
+    return this.calls.filter((c) => c.method === 'PUT' && !c.path.includes('/properties'));
+  }
+
+  get propertyWrites() {
+    return this.calls.filter((c) => c.method !== 'GET' && c.path.includes('/properties'));
+  }
+
+  /** The DocSync notice value currently stored on the page, if any. */
+  notice(): { entries: Array<{ issueKey: string; state: string }> } | undefined {
+    return this.properties.get('docsync-ai-notice')?.value as { entries: Array<{ issueKey: string; state: string }> } | undefined;
   }
 
   fail(f: Fault) {
@@ -66,6 +83,10 @@ export class FakeAtlassian implements ProductHttp {
       return response(fault.status, { errorMessages: ['injected'] });
     }
     const key = this.issue.key;
+    if (path.startsWith('/rest/api/3/mypermissions?')) {
+      if (!path.includes(`issueKey=${key}`)) return response(404, { errorMessages: ['Issue does not exist'] });
+      return response(200, { permissions: { EDIT_ISSUES: { key: 'EDIT_ISSUES', havePermission: this.canEditIssue } } });
+    }
     if (path.startsWith(`/rest/api/3/issue/${key}?`)) return response(200, this.issue);
     if (path.startsWith(`/rest/api/3/issue/${key}/comment`)) {
       const startAt = Number(/startAt=(\d+)/.exec(path)?.[1] ?? 0);
@@ -87,12 +108,45 @@ export class FakeAtlassian implements ProductHttp {
     const m = /^\/wiki\/api\/v2\/pages\/(\d+)/.exec(path);
     if (!m || m[1] !== this.page.id) return response(404, { message: 'Page not found' });
     if (this.forbiddenPage) return response(403, { message: 'Forbidden' });
+    if (path.includes('/properties')) return this.handleProperty(method, path, init?.body);
     if (method === 'GET') return response(200, this.pageJson());
     if (method === 'PUT') {
       const payload = JSON.parse(init!.body!);
       if (payload.version.number !== this.page.version + 1) return response(409, { message: 'Version conflict' });
       this.applyPut(init!.body!);
       return response(200, this.pageJson());
+    }
+    return response(405, {});
+  }
+
+  private handleProperty(method: string, path: string, body?: string): HttpResponse {
+    const json = (p: { id: string; key: string; value: unknown; version: number }) => ({ id: p.id, key: p.key, value: p.value, version: { number: p.version } });
+    if (method === 'GET') {
+      const key = decodeURIComponent(/[?&]key=([^&]+)/.exec(path)?.[1] ?? '');
+      const found = this.properties.get(key);
+      return response(200, { results: found ? [json(found)] : [] });
+    }
+    if (this.forbiddenPropertyWrites) return response(403, { message: 'Forbidden' });
+    const byId = /\/properties\/(\d+)$/.exec(path)?.[1];
+    const existing = [...this.properties.values()].find((p) => p.id === byId);
+    if (method === 'POST') {
+      const payload = JSON.parse(body!);
+      if (this.properties.has(payload.key)) return response(409, { message: 'Property already exists' });
+      const created = { id: String(++this.nextPropertyId), key: payload.key, value: payload.value, version: 1 };
+      this.properties.set(payload.key, created);
+      return response(200, json(created));
+    }
+    if (!existing) return response(404, { message: 'Property not found' });
+    if (method === 'PUT') {
+      const payload = JSON.parse(body!);
+      if (payload.version?.number !== existing.version + 1) return response(409, { message: 'Version conflict' });
+      const updated = { ...existing, value: payload.value, version: existing.version + 1 };
+      this.properties.set(existing.key, updated);
+      return response(200, json(updated));
+    }
+    if (method === 'DELETE') {
+      this.properties.delete(existing.key);
+      return response(204, '');
     }
     return response(405, {});
   }

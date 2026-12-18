@@ -3,9 +3,11 @@
  *
  * Flow: link page → analyze (Rovo agent, or the manual fallback) → review the
  * diff and evidence → approve & publish → verified result plus audit trail.
+ * When a linked issue is resolved, the panel leads with a one-click Rovo draft,
+ * and refreshes itself while the agent works so the draft appears on its own.
  * Only UI Kit components from @forge/react are used, as Forge requires.
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ForgeReconciler, {
   Box,
   Button,
@@ -52,11 +54,13 @@ interface PanelState {
   page: { id: string; title: string; version: number; spaceId: string; webUrl: string | null; allowed: boolean } | null;
   pageError: string | null;
   proposals: Proposal[];
-  candidate: { pendingChanges: number; lastEventAt: string } | null;
+  candidate: { pendingChanges: number; lastEventAt: string; resolvedAt?: string } | null;
+  pageNotice: NoticeState | 'NONE' | 'UNKNOWN';
   audit: AuditEntry[];
   agent: { key: string; name: string };
   allowlistConfigured: boolean;
 }
+type NoticeState = 'ISSUE_RESOLVED' | 'PENDING_REVIEW' | 'NEEDS_CONTEXT' | 'NEEDS_RERUN';
 interface Failure { ok: false; error?: string; errors?: string[]; code?: string }
 interface EvidenceSource { id: string; kind: string; label: string; createdAt?: string; flags: string[]; text: string }
 interface PublishResult { outcome: string; message: string; newVersion?: number; pageUrl?: string | null; needs?: string[] }
@@ -66,6 +70,15 @@ const STATUS_APPEARANCE: Record<Status, 'default' | 'success' | 'removed' | 'inp
   STALE: 'moved', PUBLISHING: 'inprogress', VERIFIED: 'success', PUBLISHED_UNVERIFIED: 'moved',
 };
 const DECISION_LABEL = { PROPOSE_UPDATE: 'Update proposed', NEEDS_CONTEXT: 'Needs context', NO_CHANGE: 'No change needed' } as const;
+const NOTICE_LABEL: Record<NoticeState, string> = {
+  ISSUE_RESOLVED: 'issue resolved, docs being checked',
+  PENDING_REVIEW: 'update pending review',
+  NEEDS_CONTEXT: 'needs more context',
+  NEEDS_RERUN: 'update being re-checked',
+};
+/** While the Rovo chat is open, poll for the saved draft: every 5 s for up to 3 minutes. */
+const POLL_MS = 5000;
+const POLL_LIMIT = 36;
 
 /** invoke() returns the body directly unless metadata was requested; unwrap both shapes. */
 async function call<T>(key: string, payload?: Record<string, unknown>): Promise<T> {
@@ -414,6 +427,9 @@ const App = () => {
   const [rovoOpened, setRovoOpened] = useState(false);
   const [manual, setManual] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [waitingForRovo, setWaitingForRovo] = useState(false);
+  /** Newest proposal ID when Rovo was opened; a different one means the agent saved a draft. */
+  const proposalAtOpen = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -427,16 +443,44 @@ const App = () => {
     rovo.isEnabled().then(setRovoEnabled).catch(() => setRovoEnabled(false));
   }, [refresh]);
 
+  // Stop waiting as soon as the agent's draft shows up.
+  const newestId = state?.proposals[0]?.proposalId ?? null;
+  useEffect(() => {
+    if (waitingForRovo && newestId !== proposalAtOpen.current) setWaitingForRovo(false);
+  }, [waitingForRovo, newestId]);
+
+  // While waiting, refresh quietly so the reviewer never has to click Refresh.
+  useEffect(() => {
+    if (!waitingForRovo) return undefined;
+    let polls = 0;
+    const timer = setInterval(() => {
+      polls += 1;
+      if (polls > POLL_LIMIT) {
+        clearInterval(timer);
+        setWaitingForRovo(false);
+        return;
+      }
+      call<PanelState | Failure>('getPanelState').then((r) => { if (r.ok) setState(r); }).catch(() => undefined);
+    }, POLL_MS);
+    return () => clearInterval(timer);
+  }, [waitingForRovo]);
+
   const openRovo = async () => {
     if (!state?.mapping) return;
+    const resolved = Boolean(state.candidate?.resolvedAt) || state.issue.statusCategory === 'done';
     // Only identifiers go into the prompt; the agent fetches content through its read-only tool.
     await rovo.open({
       type: 'forge',
       agentKey: state.agent.key,
       agentName: state.agent.name,
-      prompt: `Analyze Jira issue ${state.issue.key} against its linked Confluence page ${state.mapping.pageId}. Call read-docsync-context, decide PROPOSE_UPDATE, NO_CHANGE or NEEDS_CONTEXT, and save the result with save-docsync-draft.`,
+      prompt:
+        `${resolved ? `Jira issue ${state.issue.key} is resolved. ` : ''}` +
+        `Analyze Jira issue ${state.issue.key} against its linked Confluence page ${state.mapping.pageId}. ` +
+        'Call read-docsync-context, decide PROPOSE_UPDATE, NO_CHANGE or NEEDS_CONTEXT, and save the result with save-docsync-draft.',
     });
+    proposalAtOpen.current = state.proposals[0]?.proposalId ?? null;
     setRovoOpened(true);
+    setWaitingForRovo(true);
   };
 
   if (loadError) {
@@ -454,6 +498,9 @@ const App = () => {
   const active = state.proposals.find((p) => p.status === 'IN_REVIEW' || p.status === 'INFO' || p.status === 'PUBLISHING');
   const latest = active ?? state.proposals[0];
   const canAnalyze = Boolean(state.mapping && state.page && state.page.allowed);
+  const inReview = active?.status === 'IN_REVIEW' || active?.status === 'PUBLISHING';
+  // Resolved, linked, and nothing waiting for review yet: lead with the one-click draft.
+  const resolvedNeedsDraft = Boolean(state.candidate?.resolvedAt) && canAnalyze && !inReview && !manual;
 
   return (
     <Stack space="space.200">
@@ -463,7 +510,23 @@ const App = () => {
         <LoadingButton appearance="subtle" isLoading={refreshing} onClick={refresh}>Refresh</LoadingButton>
       </Inline>
 
-      {state.candidate && state.candidate.pendingChanges > 0 && (
+      {resolvedNeedsDraft && (
+        <SectionMessage appearance="discovery" title={`${state.issue.key} is resolved: check the documentation now`}>
+          <Stack space="space.100">
+            <Text>
+              {`This issue was resolved ${fmt(state.candidate?.resolvedAt)}.` +
+                (state.pageNotice === 'ISSUE_RESOLVED' ? ` Readers of "${state.page?.title ?? 'the linked page'}" are told an update is being checked.` : '') +
+                ' Draft the update now, so it only needs your approval.'}
+            </Text>
+            <Inline space="space.100">
+              {rovoEnabled && <Button appearance="primary" onClick={openRovo}>Draft with Rovo</Button>}
+              <Button appearance={rovoEnabled ? 'default' : 'primary'} onClick={() => setManual(true)}>Write draft manually</Button>
+            </Inline>
+          </Stack>
+        </SectionMessage>
+      )}
+
+      {!resolvedNeedsDraft && state.candidate && state.candidate.pendingChanges > 0 && (
         <SectionMessage appearance="discovery" title="Documentation may be out of date">
           <Text>{`${state.candidate.pendingChanges} relevant Jira change(s) since the last review (latest ${fmt(state.candidate.lastEventAt)}). Run an analysis to check the linked page.`}</Text>
         </SectionMessage>
@@ -471,23 +534,40 @@ const App = () => {
 
       <PageLink state={state} onChanged={refresh} />
 
+      {state.mapping && state.pageNotice !== 'UNKNOWN' && (
+        <Inline space="space.100" alignBlock="center" shouldWrap>
+          <Text>Confluence readers see:</Text>
+          {state.pageNotice === 'NONE'
+            ? <Lozenge>no pending notice</Lozenge>
+            : <Lozenge appearance={state.pageNotice === 'PENDING_REVIEW' ? 'inprogress' : 'new'}>{NOTICE_LABEL[state.pageNotice]}</Lozenge>}
+        </Inline>
+      )}
+
       {!state.allowlistConfigured && (
         <Text><Em>No Confluence space allowlist is configured, so any page you can edit may be linked. Admins can restrict this with the DOCSYNC_ALLOWED_SPACE_IDS variable.</Em></Text>
       )}
 
-      {canAnalyze && !manual && (
+      {canAnalyze && !manual && !resolvedNeedsDraft && (
         <Stack space="space.100">
           <Inline space="space.100" shouldWrap>
             {rovoEnabled && <Button appearance="primary" onClick={openRovo}>Analyze with Rovo</Button>}
             <Button appearance={rovoEnabled ? 'default' : 'primary'} onClick={() => setManual(true)}>Write draft manually</Button>
           </Inline>
           {rovoEnabled === false && <Text><Em>Rovo is not enabled on this site, so use the manual draft. It goes through the same checks.</Em></Text>}
-          {rovoOpened && (
-            <SectionMessage appearance="information">
-              <Text>The DocSync Analyst agent is working in the Rovo chat. When it says the draft is saved, click Refresh to review it here. The agent cannot publish anything.</Text>
-            </SectionMessage>
-          )}
         </Stack>
+      )}
+
+      {rovoOpened && (
+        <SectionMessage appearance="information">
+          <Inline space="space.100" alignBlock="center">
+            {waitingForRovo && <Spinner size="small" label="Waiting for the Rovo draft" />}
+            <Text>
+              {waitingForRovo
+                ? 'The DocSync Analyst agent is working in the Rovo chat. Its draft will appear here automatically. The agent cannot publish anything.'
+                : 'Rovo finished, or stopped responding. If no new draft appears below, click Refresh.'}
+            </Text>
+          </Inline>
+        </SectionMessage>
       )}
 
       {manual && <ManualDraft issueKey={state.issue.key} onDone={() => { setManual(false); refresh(); }} />}

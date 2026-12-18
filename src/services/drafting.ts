@@ -14,6 +14,7 @@ import type { Repository } from '../storage/repository';
 import { getPage, type ConfluencePage } from './confluence';
 import { ApiError, describeApiError, type ProductHttp } from './http';
 import { loadIssueEvidence, type JiraIssueSummary } from './jira';
+import { syncNoticeForProposal, type NoticeUpdate } from './pageNotice';
 
 export interface DraftDeps {
   http: ProductHttp;
@@ -26,7 +27,7 @@ export interface DraftDeps {
 export type DraftErrorCode = 'VALIDATION' | 'NOT_LINKED' | 'STALE_CONTEXT' | 'NOT_ALLOWED' | 'SECRET' | 'UNSAFE_SECTION' | 'BUSY' | 'API';
 
 export type DraftResult =
-  | { ok: true; proposal: Proposal; message: string }
+  | { ok: true; proposal: Proposal; message: string; /** Whether the Confluence page notice was brought up to date. */ pageNotice: NoticeUpdate }
   | { ok: false; code: DraftErrorCode; errors: string[] };
 
 /** Values the agent saw in readContext. A draft built on older data is refused. */
@@ -233,9 +234,18 @@ export async function createDraft(
     outcome: `${origin}:${proposal.decision}`,
   });
 
+  // Tell Confluence readers that an update is pending (best-effort, never blocks the draft).
+  const pageNotice = await syncNoticeForProposal(deps.http, proposal, deps.now);
+
+  const noticeLine =
+    pageNotice === 'failed'
+      ? ' The "update pending" notice on the Confluence page could not be set (the user may lack edit permission on the page).'
+      : proposal.decision === 'PROPOSE_UPDATE'
+        ? ' Readers of the Confluence page now see that an update is pending review.'
+        : '';
   const message =
     proposal.decision === 'PROPOSE_UPDATE'
-      ? `Draft saved for review (not published). The user must open the DocSync AI panel on ${proposal.issueKey}, review the diff and approve it. Nothing has been changed in Confluence.`
-      : `Outcome ${proposal.decision} recorded. No Confluence change will be made.`;
-  return { ok: true, proposal, message };
+      ? `Draft saved for review (not published). The user must open the DocSync AI panel on ${proposal.issueKey}, review the diff and approve it. The page content has not been changed.${noticeLine}`
+      : `Outcome ${proposal.decision} recorded. No Confluence page content will be changed.${noticeLine}`;
+  return { ok: true, proposal, message, pageNotice };
 }

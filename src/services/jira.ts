@@ -92,6 +92,22 @@ export async function getIssueSummary(http: ProductHttp, issueKey: string): Prom
   return toSummary(await fetchRawIssue(http, issueKey));
 }
 
+/**
+ * True when the calling user holds Jira's EDIT_ISSUES permission on this issue.
+ * Linking or unlinking a page changes what DocSync AI drafts and publishes for
+ * the issue, so viewers who cannot edit the issue must not be able to do it.
+ * GET /rest/api/3/mypermissions needs read:jira-work, which the app already has.
+ */
+export async function canEditIssue(http: ProductHttp, issueKey: string): Promise<boolean> {
+  requireIssueKey(issueKey);
+  const res = await getJson<{ permissions?: Record<string, { havePermission?: boolean }> }>(
+    http,
+    `/rest/api/3/mypermissions?issueKey=${encodeURIComponent(issueKey)}&permissions=EDIT_ISSUES`,
+    'Check Jira permissions',
+  );
+  return res.permissions?.EDIT_ISSUES?.havePermission === true;
+}
+
 async function fetchComments(http: ProductHttp, issueKey: string): Promise<RawComment[]> {
   const all: RawComment[] = [];
   for (let startAt = 0; startAt < MAX_COMMENTS; startAt += PAGE_SIZE) {

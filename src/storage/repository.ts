@@ -28,6 +28,8 @@ export interface Candidate {
   pendingChanges: number;
   lastEventType: string;
   lastEventAt: string;
+  /** Set when the issue moved to Done; cleared when it is reopened or a draft is saved. */
+  resolvedAt?: string;
 }
 
 export type AuditAction =

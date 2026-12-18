@@ -11,7 +11,13 @@ const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
   { name: 'JSON Web Token', re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
   { name: 'GitHub token', re: /\bgh[pousr]_[A-Za-z0-9]{30,}\b/ },
   { name: 'Slack token', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}/ },
-  { name: 'generic secret assignment', re: /\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s"']{8,}/i },
+  // The value must look like a credential: at least 8 characters mixing letters
+  // and digits, or 20+ characters of token alphabet. Plain words are not secrets,
+  // so documentation such as "password: required" or "api_key=configured" passes.
+  {
+    name: 'generic secret assignment',
+    re: /\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?(?:(?=[^\s"']*\d)(?=[^\s"']*[A-Za-z])[^\s"']{8,}|[A-Za-z0-9_\-+/=]{20,})/i,
+  },
 ];
 
 export function findSecrets(text: string): string[] {

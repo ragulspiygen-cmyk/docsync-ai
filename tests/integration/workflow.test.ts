@@ -8,6 +8,8 @@ import type { AppConfig } from '../../src/config';
 import { verifySection } from '../../src/domain/managedSection';
 import { createDraft, loadContext, type DraftDeps } from '../../src/services/drafting';
 import { approveAndPublish, rejectProposal, type PublishDeps } from '../../src/services/publisher';
+import { linkIssuePage, unlinkIssuePage } from '../../src/services/linking';
+import { updatePageNotice } from '../../src/services/pageNotice';
 import { MemoryStore } from '../../src/storage/kv';
 import { Repository } from '../../src/storage/repository';
 import { FakeAtlassian, fixture } from '../helpers/fakeAtlassian';
@@ -23,6 +25,9 @@ const noSleep = async () => undefined;
 
 function draftDeps(): DraftDeps {
   return { http: fake, repo, config, now: NOW, newId: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, '0')}` };
+}
+function linkDeps() {
+  return { http: fake, repo, config, now: NOW };
 }
 function publishDeps(): PublishDeps {
   return { http: fake, repo, config, now: NOW, sleep: noSleep };
@@ -369,5 +374,157 @@ describe('publisher guards', () => {
     expect(fake.page.body).toContain('<ac:structured-macro ac:name="info" ac:schema-version="1" ac:macro-id="a1b2">');
     expect(fake.page.body).toContain('<table><tbody><tr><th>Method</th>');
     expect(verifySection(fake.page.body, 'Duplicate request handling', 'POST /v1/payments requires an Idempotency-Key header.\nThe server stores each key for 24 hours. A repeated request with the same key returns the original result and does not create a second charge.\nSynced by DocSync AI from SHOP-105 · reviewed and approved 2026-12-12')).toBe(true);
+  });
+});
+
+describe('separation of duties (optional)', () => {
+  it('blocks the drafter from approving their own draft when the rule is on', async () => {
+    config = { allowedSpaceIds: ['98306'], requireSeparateApprover: true };
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    const self = await approve(d.proposal.proposalId, { actor: 'acct-dev' });
+    expect(self.outcome).toBe('NOT_ALLOWED');
+    expect(fake.puts).toHaveLength(0);
+    expect((await repo.getProposal(d.proposal.proposalId))?.status).toBe('IN_REVIEW');
+    expect((await approve(d.proposal.proposalId, { actor: 'acct-reviewer' })).outcome).toBe('VERIFIED');
+  });
+
+  it('lets the drafter approve when the rule is off (default)', async () => {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    expect((await approve(d.proposal.proposalId, { actor: 'acct-dev' })).outcome).toBe('VERIFIED');
+  });
+});
+
+describe('linking and unlinking a page', () => {
+
+  it('requires EDIT_ISSUES on the issue to link or unlink', async () => {
+    await repo.deleteMapping('SHOP-105');
+    fake.canEditIssue = false;
+    const link = await linkIssuePage(linkDeps(), 'SHOP-105', 'acct-viewer', '65601');
+    expect(link).toMatchObject({ ok: false, code: 'NOT_ALLOWED' });
+    expect(await repo.getMapping('SHOP-105')).toBeUndefined();
+
+    fake.canEditIssue = true;
+    expect((await linkIssuePage(linkDeps(), 'SHOP-105', 'acct-dev', '65601')).ok).toBe(true);
+    fake.canEditIssue = false;
+    expect(await unlinkIssuePage(linkDeps(), 'SHOP-105', 'acct-viewer')).toMatchObject({ ok: false, code: 'NOT_ALLOWED' });
+    expect((await repo.getMapping('SHOP-105'))?.pageId).toBe('65601');
+  });
+
+  it('unlinking retires the active draft and the change counter', async () => {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    await repo.saveCandidate({ issueKey: 'SHOP-105', pendingChanges: 2, lastEventType: 'avi:jira:commented:issue', lastEventAt: NOW().toISOString() });
+
+    expect((await unlinkIssuePage(linkDeps(), 'SHOP-105', 'acct-dev')).ok).toBe(true);
+    expect(await repo.getMapping('SHOP-105')).toBeUndefined();
+    expect(await repo.getCandidate('SHOP-105')).toBeUndefined();
+    expect(await repo.getActiveId('SHOP-105', '65601')).toBeUndefined();
+    expect((await repo.getProposal(d.proposal.proposalId))?.status).toBe('SUPERSEDED');
+    expect((await approve(d.proposal.proposalId)).outcome).toBe('NOT_PUBLISHABLE');
+    expect(fake.puts).toHaveLength(0);
+  });
+
+  it('refuses to unlink while a publish is running', async () => {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    await repo.saveProposal({ ...d.proposal, status: 'PUBLISHING' });
+    expect(await unlinkIssuePage(linkDeps(), 'SHOP-105', 'acct-dev')).toMatchObject({ ok: false, code: 'BUSY' });
+    expect((await repo.getMapping('SHOP-105'))?.pageId).toBe('65601');
+  });
+
+  it('re-linking the same page keeps the active draft', async () => {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    expect((await linkIssuePage(linkDeps(), 'SHOP-105', 'acct-dev', '65601')).ok).toBe(true);
+    expect((await repo.getProposal(d.proposal.proposalId))?.status).toBe('IN_REVIEW');
+  });
+});
+
+describe('Confluence page notice ("update pending")', () => {
+  const noticeStates = () => fake.notice()?.entries.map((e) => [e.issueKey, e.state]) ?? [];
+
+  it('a saved draft tells page readers an update is pending, without changing the page', async () => {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    expect(d.pageNotice).toBe('updated');
+    expect(d.message).toContain('pending review');
+    expect(noticeStates()).toEqual([['SHOP-105', 'PENDING_REVIEW']]);
+    expect(fake.page.version).toBe(4);
+    expect(fake.puts).toHaveLength(0);
+  });
+
+  it('a verified publish clears the notice and writes the page exactly once', async () => {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    expect((await approve(d.proposal.proposalId)).outcome).toBe('VERIFIED');
+    expect(fake.notice()).toBeUndefined();
+    expect(fake.puts).toHaveLength(1);
+    expect(fake.page.version).toBe(5);
+  });
+
+  it('moves from "issue resolved" to "pending review" when Rovo saves the draft', async () => {
+    await updatePageNotice(fake, '65601', 'SHOP-105', 'ISSUE_RESOLVED', NOW);
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    expect(noticeStates()).toEqual([['SHOP-105', 'PENDING_REVIEW']]);
+  });
+
+  it('NO_CHANGE clears the notice; NEEDS_CONTEXT says more detail is needed', async () => {
+    await updatePageNotice(fake, '65601', 'SHOP-105', 'ISSUE_RESOLVED', NOW);
+    const info = { issueKey: 'SHOP-105', pageId: '65601', decision: 'NEEDS_CONTEXT', reason: 'No QA confirmation yet.' };
+    expect((await draft(info)).ok).toBe(true);
+    expect(noticeStates()).toEqual([['SHOP-105', 'NEEDS_CONTEXT']]);
+
+    expect((await draft({ ...info, decision: 'NO_CHANGE', reason: 'The page already covers it.' })).ok).toBe(true);
+    expect(fake.notice()).toBeUndefined();
+  });
+
+  it('rejecting the draft clears the notice', async () => {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    expect((await rejectProposal({ repo, now: NOW, http: fake }, d.proposal.proposalId, 'acct-reviewer', 'Wrong section')).ok).toBe(true);
+    expect(fake.notice()).toBeUndefined();
+  });
+
+  it('a page conflict asks for a re-run instead of claiming the update is ready', async () => {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    fake.editPageExternally(fake.page.body + '<p>Edited by a human.</p>');
+    expect((await approve(d.proposal.proposalId)).outcome).toBe('CONFLICT');
+    expect(noticeStates()).toEqual([['SHOP-105', 'NEEDS_RERUN']]);
+  });
+
+  it('unlinking the page removes its notice', async () => {
+    expect((await draft()).ok).toBe(true);
+    expect((await unlinkIssuePage(linkDeps(), 'SHOP-105', 'acct-dev')).ok).toBe(true);
+    expect(fake.notice()).toBeUndefined();
+  });
+
+  it('keeps notices from other issues on the same page', async () => {
+    await updatePageNotice(fake, '65601', 'PAY-7', 'PENDING_REVIEW', NOW);
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    await approve(d.proposal.proposalId);
+    expect(noticeStates()).toEqual([['PAY-7', 'PENDING_REVIEW']]);
+  });
+
+  it('a user who cannot edit the page still gets the draft; only the notice is skipped', async () => {
+    fake.forbiddenPropertyWrites = true;
+    const d = await draft();
+    expect(d.ok).toBe(true);
+    if (!d.ok) return;
+    expect(d.pageNotice).toBe('failed');
+    expect(d.message).toContain('could not be set');
+    expect((await repo.getProposal(d.proposal.proposalId))?.status).toBe('IN_REVIEW');
+  });
+
+  it('a notice failure never changes a publish outcome', async () => {
+    const d = await draft();
+    if (!d.ok) throw new Error('draft failed');
+    fake.forbiddenPropertyWrites = true;
+    expect((await approve(d.proposal.proposalId)).outcome).toBe('VERIFIED');
+    expect(fake.page.version).toBe(5);
   });
 });
