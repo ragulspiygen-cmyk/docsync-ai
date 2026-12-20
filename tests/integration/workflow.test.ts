@@ -4,10 +4,10 @@
  * and which writes did or did not happen.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { AppConfig } from '../../src/config';
+import { loadConfig, type AppConfig } from '../../src/config';
 import { verifySection } from '../../src/domain/managedSection';
 import { createDraft, loadContext, type DraftDeps } from '../../src/services/drafting';
-import { approveAndPublish, rejectProposal, type PublishDeps } from '../../src/services/publisher';
+import { approveAndPublish, rejectProposal, repairInterruptedPublish, type PublishDeps } from '../../src/services/publisher';
 import { linkIssuePage, unlinkIssuePage } from '../../src/services/linking';
 import { updatePageNotice } from '../../src/services/pageNotice';
 import { MemoryStore } from '../../src/storage/kv';
@@ -526,5 +526,277 @@ describe('Confluence page notice ("update pending")', () => {
     fake.forbiddenPropertyWrites = true;
     expect((await approve(d.proposal.proposalId)).outcome).toBe('VERIFIED');
     expect(fake.page.version).toBe(5);
+  });
+});
+
+// ── Fixes from the 2026-12-20 review ────────────────────────────────────────
+describe('review fixes', () => {
+  const adf = (text: string) => ({ type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });
+  const commentText = (id: string) => fake.comments.find((c) => c.id === id)!.body.content[0].content[0].text as string;
+  const setCommentText = (id: string, text: string) => {
+    fake.comments.find((c) => c.id === id)!.body = adf(text);
+  };
+  async function ready(): Promise<string> {
+    const d = await draft();
+    if (!d.ok) throw new Error(d.errors.join());
+    return d.proposal.proposalId;
+  }
+  /** Puts a proposal into PUBLISHING as if the function died mid-publish (lock expired). */
+  async function stuck(applyWrite: boolean): Promise<string> {
+    const id = await ready();
+    const p = (await repo.getProposal(id))!;
+    const approvedAt = NOW().toISOString();
+    await repo.saveProposal({ ...p, status: 'PUBLISHING', approvedBy: 'acct-reviewer', approvedAt });
+    if (applyWrite) {
+      const { applyManagedPatch } = await import('../../src/domain/managedSection');
+      const patch = applyManagedPatch(fake.page.body, { targetSection: p.targetSection, newText: p.newText, issueKey: p.issueKey, approvedAtIso: approvedAt });
+      if (!patch.ok) throw new Error(patch.reason);
+      fake.page = { ...fake.page, body: patch.body, version: fake.page.version + 1 };
+    }
+    return id;
+  }
+
+  describe('#1 a publish stuck in PUBLISHING can be repaired', () => {
+    it('page unchanged: back to IN_REVIEW without writing, then a normal publish works', async () => {
+      const id = await stuck(false);
+      const r = await repairInterruptedPublish(publishDeps(), id, 'acct-reviewer');
+      expect(r.outcome).toBe('FAILED');
+      expect(r.errorCode).toBe('INTERRUPTED');
+      expect(fake.puts).toHaveLength(0);
+      expect((await repo.getProposal(id))?.status).toBe('IN_REVIEW');
+      expect(store.data.has(`lock:publish:${id}`)).toBe(false);
+      expect((await approve(id)).outcome).toBe('VERIFIED');
+      expect(fake.puts).toHaveLength(1);
+    });
+
+    it('write had landed: VERIFIED, never written again, and the page banner is cleared', async () => {
+      const id = await stuck(true);
+      const r = await repairInterruptedPublish(publishDeps(), id, 'acct-reviewer');
+      expect(r.outcome).toBe('VERIFIED');
+      expect(fake.puts).toHaveLength(0);
+      expect((await repo.getProposal(id))?.status).toBe('VERIFIED');
+      expect(await repo.getActiveId('SHOP-105', '65601')).toBeUndefined();
+      expect(fake.notice()).toBeUndefined();
+    });
+
+    it('page changed by someone else: CONFLICT, no write', async () => {
+      const id = await stuck(false);
+      fake.editPageExternally(fake.page.body + '<p>other</p>');
+      expect((await repairInterruptedPublish(publishDeps(), id, 'acct-reviewer')).outcome).toBe('CONFLICT');
+      expect(fake.puts).toHaveLength(0);
+      expect((await repo.getProposal(id))?.status).toBe('CONFLICT');
+    });
+
+    it('while the publish lock is held it changes nothing', async () => {
+      const id = await stuck(false);
+      await repo.acquirePublishLock(id, 'someone');
+      const r = await repairInterruptedPublish(publishDeps(), id, 'acct-reviewer');
+      expect(r.outcome).toBe('IN_PROGRESS');
+      expect(r.message).toContain('5 minutes');
+      expect((await repo.getProposal(id))?.status).toBe('PUBLISHING');
+      expect(store.data.has(`lock:publish:${id}`)).toBe(true); // someone else's lock is left alone
+    });
+
+    it('a proposal that is not PUBLISHING is left alone', async () => {
+      const id = await ready();
+      expect((await repairInterruptedPublish(publishDeps(), id, 'acct-reviewer')).outcome).toBe('NOT_PUBLISHABLE');
+      expect((await repo.getProposal(id))?.status).toBe('IN_REVIEW');
+      expect((await repairInterruptedPublish(publishDeps(), '00000000-0000-4000-8000-999999999999', 'x')).outcome).toBe('NOT_FOUND');
+    });
+
+    it('after the repair the issue can be re-linked again (it was blocked as BUSY)', async () => {
+      const id = await stuck(false);
+      expect(await unlinkIssuePage(linkDeps(), 'SHOP-105', 'acct-dev')).toMatchObject({ ok: false, code: 'BUSY' });
+      await repairInterruptedPublish(publishDeps(), id, 'acct-reviewer');
+      expect((await unlinkIssuePage(linkDeps(), 'SHOP-105', 'acct-dev')).ok).toBe(true);
+    });
+  });
+
+  describe('#4 an edited comment is never published as VERIFIED without a warning', () => {
+    it('STALE when a long cited comment is edited after the first 1,500 characters', async () => {
+      const long = `${commentText('10203')} ${'Details. '.repeat(250)}`; // ~2,500 characters
+      setCommentText('10203', long);
+      const id = await ready();
+      setCommentText('10203', `${long} Update: we reverted this.`);
+      const r = await approve(id);
+      expect(r.outcome).toBe('STALE_EVIDENCE');
+      expect(r.message).toContain('jira-comment:10203');
+      expect(fake.puts).toHaveLength(0);
+      expect((await repo.getProposal(id))?.status).toBe('STALE');
+    });
+
+    it('a long uncited comment edited after the cut-off needs acknowledgement', async () => {
+      const long = `${commentText('10201')} ${'Context. '.repeat(250)}`;
+      setCommentText('10201', long);
+      const id = await ready();
+      setCommentText('10201', `${long} We cancelled this feature.`);
+      const first = await approve(id);
+      expect(first.outcome).toBe('NEEDS_ACK');
+      expect(first.needs).toEqual(['newEvidence']);
+      expect(first.message).toContain('jira-comment:10201');
+      expect(fake.puts).toHaveLength(0);
+    });
+
+    it('an edit to a comment the draft does not cite needs acknowledgement, then publishes', async () => {
+      const id = await ready();
+      setCommentText('10201', 'Update: we cancelled this feature.');
+      const first = await approve(id);
+      expect(first.outcome).toBe('NEEDS_ACK');
+      expect(first.needs).toEqual(['newEvidence']);
+      expect(first.message).toContain('edited (jira-comment:10201)');
+      expect(fake.puts).toHaveLength(0);
+      expect((await repo.getProposal(id))?.status).toBe('IN_REVIEW');
+      expect((await approve(id, { acknowledgeNewEvidence: true })).outcome).toBe('VERIFIED');
+    });
+
+    it('a deleted uncited comment needs acknowledgement', async () => {
+      const id = await ready();
+      fake.comments = fake.comments.filter((c) => c.id !== '10201');
+      const r = await approve(id);
+      expect(r.outcome).toBe('NEEDS_ACK');
+      expect(r.message).toContain('deleted or hidden (jira-comment:10201)');
+    });
+
+    it('drafts saved before this fix (no per-source hashes) still catch an uncited edit', async () => {
+      const id = await ready();
+      const { sourceHashesAtDraft: _dropped, ...legacy } = (await repo.getProposal(id))!;
+      await repo.saveProposal(legacy);
+      setCommentText('10201', 'Update: we cancelled this feature.');
+      const r = await approve(id);
+      expect(r.outcome).toBe('NEEDS_ACK');
+      expect(r.message).toContain('does not cite was edited or removed');
+      expect(fake.puts).toHaveLength(0);
+    });
+
+    it('nothing changed: publishes straight away with no extra acknowledgement', async () => {
+      const id = await ready();
+      expect((await approve(id)).outcome).toBe('VERIFIED');
+    });
+  });
+
+  describe('#5 the backend publishes only to the currently linked page', () => {
+    it('refuses a draft whose page is no longer the linked page', async () => {
+      const id = await ready();
+      // The link moved without retiring the draft (e.g. a direct call or a race with the panel).
+      await repo.saveMapping({ issueKey: 'SHOP-105', pageId: '70001', pageTitle: 'Other page', spaceId: '98306', linkedBy: 'acct-dev', linkedAt: NOW().toISOString() });
+      const r = await approve(id);
+      expect(r.outcome).toBe('NOT_PUBLISHABLE');
+      expect(r.errorCode).toBe('NOT_LINKED');
+      expect(r.message).toContain('70001');
+      expect(fake.puts).toHaveLength(0);
+      expect((await repo.getProposal(id))?.status).toBe('SUPERSEDED');
+      expect(await repo.getActiveId('SHOP-105', '65601')).toBeUndefined();
+      expect((await repo.listAudit('SHOP-105'))[0]).toMatchObject({ action: 'PUBLISH_FAILED', outcome: 'page-not-linked' });
+    });
+
+    it('refuses when the issue was unlinked', async () => {
+      const id = await ready();
+      await repo.deleteMapping('SHOP-105');
+      const r = await approve(id);
+      expect(r.outcome).toBe('NOT_PUBLISHABLE');
+      expect(r.message).toContain('no longer linked');
+      expect(fake.puts).toHaveLength(0);
+    });
+
+    it('refuses when the link changes during the publish, just before the write', async () => {
+      const id = await ready();
+      const original = fake.confluence.bind(fake);
+      fake.confluence = async (path, init) => {
+        const res = await original(path, init);
+        if ((init?.method ?? 'GET') === 'GET' && /^\/wiki\/api\/v2\/pages\/65601\?/.test(path)) {
+          await repo.saveMapping({ issueKey: 'SHOP-105', pageId: '70001', pageTitle: 'Other page', spaceId: '98306', linkedBy: 'acct-dev', linkedAt: NOW().toISOString() });
+        }
+        return res;
+      };
+      const r = await approve(id);
+      expect(r.outcome).toBe('NOT_PUBLISHABLE');
+      expect(fake.puts).toHaveLength(0);
+      expect(fake.page.version).toBe(4);
+    });
+  });
+
+  describe('#6 reject and approve cannot interleave', () => {
+    it('a reject that starts while the publish still shows IN_REVIEW is refused by the lock', async () => {
+      const id = await ready();
+      let rejectResult: { ok: boolean; message: string } | undefined;
+      const original = fake.confluence.bind(fake);
+      fake.confluence = async (path, init) => {
+        // The publisher's page read happens before it moves to PUBLISHING: the old race window.
+        if (!rejectResult && (init?.method ?? 'GET') === 'GET' && /^\/wiki\/api\/v2\/pages\/65601\?/.test(path)) {
+          expect((await repo.getProposal(id))?.status).toBe('IN_REVIEW');
+          rejectResult = await rejectProposal({ repo, now: NOW, http: fake }, id, 'acct-other', 'Wrong');
+        }
+        return original(path, init);
+      };
+      const r = await approve(id);
+      expect(rejectResult?.ok).toBe(false);
+      expect(rejectResult?.message).toContain('publishing this proposal right now');
+      expect(r.outcome).toBe('VERIFIED');
+      expect(fake.page.version).toBe(5);
+      const stored = await repo.getProposal(id);
+      expect(stored?.status).toBe('VERIFIED');
+      expect(stored?.rejectedBy).toBeNull();
+    });
+
+    it('approve and reject at the same moment end in one consistent state', async () => {
+      const id = await ready();
+      const [published, rejected] = await Promise.all([approve(id), rejectProposal({ repo, now: NOW, http: fake }, id, 'acct-other', 'Wrong')]);
+      const status = (await repo.getProposal(id))?.status;
+      if (rejected.ok) {
+        expect(status).toBe('REJECTED');
+        expect(fake.puts).toHaveLength(0);
+        expect(published.outcome).not.toBe('VERIFIED');
+      } else {
+        expect(status).toBe('VERIFIED');
+        expect(fake.puts).toHaveLength(1);
+      }
+      expect(store.data.has(`lock:publish:${id}`)).toBe(false);
+    });
+
+    it('a plain reject still works and releases the lock', async () => {
+      const id = await ready();
+      expect((await rejectProposal({ repo, now: NOW }, id, 'acct-reviewer', 'Wrong section')).ok).toBe(true);
+      expect((await repo.getProposal(id))?.status).toBe('REJECTED');
+      expect(store.data.has(`lock:publish:${id}`)).toBe(false);
+      expect((await approve(id)).outcome).toBe('NOT_PUBLISHABLE');
+    });
+
+    it('a reject during the write itself is refused', async () => {
+      const id = await ready();
+      let rejectResult: { ok: boolean; message: string } | undefined;
+      const original = fake.confluence.bind(fake);
+      fake.confluence = async (path, init) => {
+        if (init?.method === 'PUT') rejectResult = await rejectProposal({ repo, now: NOW, http: fake }, id, 'acct-other', 'Wrong');
+        return original(path, init);
+      };
+      expect((await approve(id)).outcome).toBe('VERIFIED');
+      expect(rejectResult?.ok).toBe(false);
+      expect((await repo.getProposal(id))?.status).toBe('VERIFIED');
+    });
+
+    it('reject is refused while a publish lock is held', async () => {
+      const id = await ready();
+      await repo.acquirePublishLock(id, 'someone');
+      expect((await rejectProposal({ repo, now: NOW }, id, 'acct-reviewer', 'x')).ok).toBe(false);
+      expect((await repo.getProposal(id))?.status).toBe('IN_REVIEW');
+    });
+  });
+
+  describe('#7 a wrong space allowlist fails closed', () => {
+    it('a space key instead of an ID allows no space at all', async () => {
+      config = loadConfig({ DOCSYNC_ALLOWED_SPACE_IDS: 'ENG' });
+      expect(config.allowedSpaceIds).toEqual([]);
+      expect(config.allowlistError).toContain('ENG');
+      await repo.deleteMapping('SHOP-105');
+      expect(await linkIssuePage(linkDeps(), 'SHOP-105', 'acct-dev', '65601')).toMatchObject({ ok: false, code: 'NOT_ALLOWED' });
+    });
+
+    it('drafting and publishing are refused too', async () => {
+      const id = await ready(); // drafted under the valid allowlist
+      config = loadConfig({ DOCSYNC_ALLOWED_SPACE_IDS: 'ENG' });
+      expect(await draft()).toMatchObject({ ok: false, code: 'NOT_ALLOWED' });
+      expect((await approve(id)).outcome).toBe('NOT_ALLOWED');
+      expect(fake.puts).toHaveLength(0);
+    });
   });
 });

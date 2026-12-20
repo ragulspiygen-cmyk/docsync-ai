@@ -4,7 +4,7 @@
  * Nothing in this module can write to Confluence.
  */
 import { isSpaceAllowed, type AppConfig } from '../config';
-import { buildCatalog, checkCitations, hashSourceText, type EvidenceCatalog, type EvidenceSource } from '../domain/evidence';
+import { buildCatalog, checkCitations, hashAllSources, hashSourceText, type EvidenceCatalog, type EvidenceSource } from '../domain/evidence';
 import { findSecrets, findUnsupportedTokens } from '../domain/guards';
 import { currentSectionText, listManagedSlugs } from '../domain/managedSection';
 import { DraftInputSchema, type Proposal } from '../domain/schemas';
@@ -207,6 +207,7 @@ export async function createDraft(
     sourceFingerprint: citable.sourceFingerprint,
     citedSourceHashes,
     sourceIdsAtDraft: ctx.catalog.sources.map((s) => s.id),
+    sourceHashesAtDraft: hashAllSources(ctx.catalog),
     status: input.decision === 'PROPOSE_UPDATE' ? 'IN_REVIEW' : 'INFO',
     createdBy: actor,
     createdAt: nowIso,

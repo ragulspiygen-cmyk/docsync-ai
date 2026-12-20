@@ -7,8 +7,10 @@
  *
  * Guarantees (blueprint §8.3, §9.4, P6):
  *  - only IN_REVIEW PROPOSE_UPDATE proposals can be published
+ *  - only to the page the issue is linked to right now
  *  - one write per proposal, even with simultaneous approvals (KVS FAIL_IF_EXISTS lock)
- *  - cited Jira evidence must be unchanged; new evidence needs explicit acknowledgement
+ *  - cited Jira evidence must be unchanged; new, edited or deleted uncited evidence needs explicit acknowledgement
+ *  - publishing and rejecting take the same per-proposal lock, so they cannot interleave
  *  - page version AND body hash must match the drafted snapshot, else CONFLICT
  *  - only the managed section changes; everything else is byte-identical
  *  - the write runs as the approving user, so Confluence enforces edit permission
@@ -16,7 +18,7 @@
  *  - a write with an uncertain outcome (timeout/5xx) is never blindly retried
  */
 import { isSpaceAllowed, type AppConfig } from '../config';
-import { detectDrift } from '../domain/evidence';
+import { detectDrift, hasUnreviewedActivity, type EvidenceDrift } from '../domain/evidence';
 import { applyManagedPatch, verifySection } from '../domain/managedSection';
 import { assertTransition, type Proposal, type ProposalStatus } from '../domain/schemas';
 import type { AuditAction, Repository } from '../storage/repository';
@@ -75,15 +77,7 @@ export async function approveAndPublish(deps: PublishDeps, req: PublishRequest):
   if (proposal.status === 'PUBLISHING') {
     // Either a publish is running (lock held) or a previous run died mid-write
     // (e.g. function timeout skipped `finally`) and its lock has expired.
-    if (!(await deps.repo.acquirePublishLock(proposal.proposalId, req.actor))) {
-      return { outcome: 'IN_PROGRESS', message: 'Another approval is publishing this proposal right now.' };
-    }
-    try {
-      return await recoverInterruptedPublish(deps, req, proposal);
-    } finally {
-      await deps.repo.releasePublishLock(proposal.proposalId);
-      await refreshNotice(deps, proposal.proposalId, proposal.status);
-    }
+    return repairInterruptedPublish(deps, proposal.proposalId, req.actor);
   }
   if (proposal.status !== 'IN_REVIEW' || proposal.decision !== 'PROPOSE_UPDATE') {
     return { outcome: 'NOT_PUBLISHABLE', message: `Proposal is ${proposal.status} and cannot be published.` };
@@ -110,6 +104,60 @@ export async function approveAndPublish(deps: PublishDeps, req: PublishRequest):
     await deps.repo.releasePublishLock(proposal.proposalId);
     await refreshNotice(deps, proposal.proposalId, proposal.status);
   }
+}
+
+/**
+ * "Check and repair" for a proposal stuck in PUBLISHING, e.g. because the
+ * function was killed mid-write and never reached `finally`. It reads the page
+ * and settles the status (see recoverInterruptedPublish); it never writes to
+ * the page. While the lock is still held (a publish is running, or the lock of
+ * a killed run has not expired yet) it changes nothing and says so.
+ */
+export async function repairInterruptedPublish(deps: PublishDeps, proposalId: string, actor: string): Promise<PublishResult> {
+  const before = await deps.repo.getProposal(proposalId);
+  if (!before) return { outcome: 'NOT_FOUND', message: 'Proposal not found.' };
+  if (before.status !== 'PUBLISHING') return { outcome: 'NOT_PUBLISHABLE', message: `Nothing to repair: the proposal is ${before.status}.` };
+  if (!(await deps.repo.acquirePublishLock(proposalId, actor))) {
+    return {
+      outcome: 'IN_PROGRESS',
+      message: 'A publish is still running, or it was interrupted less than 5 minutes ago and its lock has not expired yet. Wait a few minutes, then check again.',
+    };
+  }
+  try {
+    // Re-read under the lock: the run we thought was stuck may have just finished.
+    const proposal = await deps.repo.getProposal(proposalId);
+    if (!proposal || proposal.status !== 'PUBLISHING') {
+      return proposal?.status === 'VERIFIED' || proposal?.status === 'PUBLISHED_UNVERIFIED'
+        ? { outcome: 'ALREADY_PUBLISHED', message: `Already published as page version ${proposal.publishedPageVersion}.`, newVersion: proposal.publishedPageVersion ?? undefined }
+        : { outcome: 'NOT_PUBLISHABLE', message: `Nothing to repair: the proposal is ${proposal?.status ?? 'gone'}.` };
+    }
+    return await recoverInterruptedPublish(deps, { proposalId, actor, acknowledgeWarnings: false, acknowledgeNewEvidence: false }, proposal);
+  } finally {
+    await deps.repo.releasePublishLock(proposalId);
+    await refreshNotice(deps, proposalId, before.status);
+  }
+}
+
+/** Describes Jira activity the draft did not account for, for the NEEDS_ACK message. */
+function describeUnreviewed(drift: EvidenceDrift): string {
+  const parts: string[] = [];
+  if (drift.addedCount > 0) parts.push(`${drift.addedCount} new Jira change(s) arrived`);
+  if (drift.editedUncited.length > 0) parts.push(`${drift.editedUncited.length} comment(s) or field(s) this draft does not cite were edited (${drift.editedUncited.slice(0, 5).join(', ')})`);
+  if (drift.removedUncited.length > 0) parts.push(`${drift.removedUncited.length} source(s) were deleted or hidden (${drift.removedUncited.slice(0, 5).join(', ')})`);
+  if (drift.unexplainedChange) parts.push('Jira evidence this draft does not cite was edited or removed');
+  return parts.join('; ');
+}
+
+/**
+ * The draft must belong to the page the issue is linked to now. The panel hides
+ * drafts for an old page, but the backend must refuse them on its own.
+ */
+async function linkedPageProblem(deps: PublishDeps, proposal: Proposal): Promise<string | null> {
+  const mapping = await deps.repo.getMapping(proposal.issueKey);
+  if (mapping?.pageId === proposal.pageId) return null;
+  return mapping
+    ? `${proposal.issueKey} is now linked to page ${mapping.pageId}, not to "${proposal.pageTitle}" (${proposal.pageId}).`
+    : `${proposal.issueKey} is no longer linked to "${proposal.pageTitle}" (${proposal.pageId}).`;
 }
 
 /**
@@ -147,11 +195,23 @@ async function publishLocked(deps: PublishDeps, req: PublishRequest, proposalAtS
     return next;
   };
 
+  const refuseUnlinked = async (): Promise<PublishResult | null> => {
+    const problem = await linkedPageProblem(deps, proposal);
+    if (!problem) return null;
+    await transition('SUPERSEDED', { lastError: `${problem} This draft can no longer be published.` });
+    await audit('PUBLISH_FAILED', 'page-not-linked', { errorClass: 'NOT_LINKED' });
+    return { outcome: 'NOT_PUBLISHABLE', message: `${problem} This draft was written for the old page, so it was retired. Run a new analysis for the linked page.`, errorCode: 'NOT_LINKED' };
+  };
+
   const apiFailure = async (err: ApiError, stage: string): Promise<PublishResult> => {
     const message = describeApiError(err);
     await audit('PUBLISH_FAILED', `${stage}:${err.code}`, { errorClass: err.code });
     return { outcome: 'FAILED', message, errorCode: err.code };
   };
+
+  // 0. The draft must target the page the issue is linked to right now.
+  const unlinked = await refuseUnlinked();
+  if (unlinked) return unlinked;
 
   // 1. Re-read Jira evidence as the approver and check that cited sources are intact.
   let evidence;
@@ -161,7 +221,7 @@ async function publishLocked(deps: PublishDeps, req: PublishRequest, proposalAtS
     if (err instanceof ApiError) return apiFailure(err, 'jira-read');
     throw err;
   }
-  const drift = detectDrift(evidence.catalog, proposal.citedSourceHashes, proposal.sourceFingerprint, proposal.sourceIdsAtDraft);
+  const drift = detectDrift(evidence.catalog, proposal.citedSourceHashes, proposal.sourceFingerprint, proposal.sourceIdsAtDraft, proposal.sourceHashesAtDraft);
   if (drift.missingCited.length || drift.changedCited.length) {
     const detail = [
       drift.missingCited.length ? `deleted or hidden: ${drift.missingCited.join(', ')}` : '',
@@ -171,8 +231,8 @@ async function publishLocked(deps: PublishDeps, req: PublishRequest, proposalAtS
     await audit('PUBLISH_STALE_EVIDENCE', detail, { errorClass: 'STALE_EVIDENCE' });
     return { outcome: 'STALE_EVIDENCE', message: `Cited Jira evidence changed after drafting (${detail}). Re-run the analysis.` };
   }
-  if (drift.addedCount > 0 && !req.acknowledgeNewEvidence) {
-    return { outcome: 'NEEDS_ACK', message: `${drift.addedCount} new Jira change(s) arrived after this draft. Confirm they do not affect the proposal, or re-run the analysis.`, needs: ['newEvidence'] };
+  if (hasUnreviewedActivity(drift) && !req.acknowledgeNewEvidence) {
+    return { outcome: 'NEEDS_ACK', message: `${describeUnreviewed(drift)} after this draft. Confirm this does not affect the proposal, or re-run the analysis.`, needs: ['newEvidence'] };
   }
 
   // 2. Fresh page read immediately before the write.
@@ -200,6 +260,10 @@ async function publishLocked(deps: PublishDeps, req: PublishRequest, proposalAtS
     await audit('PUBLISH_FAILED', 'unsafe-patch', { errorClass: 'UNSAFE_PATCH' });
     return { outcome: 'FAILED', message: `Cannot patch safely: ${patch.reason}`, errorCode: 'UNSAFE_PATCH' };
   }
+
+  // Check the link again right before the write: it may have changed during the reads above.
+  const unlinkedLate = await refuseUnlinked();
+  if (unlinkedLate) return unlinkedLate;
 
   const expectedVersion = page.version + 1;
   await transition('PUBLISHING', { approvedBy: req.actor, approvedAt });
@@ -304,14 +368,32 @@ export async function rejectProposal(
   actor: string,
   reason: string,
 ): Promise<{ ok: boolean; message: string }> {
-  const proposal = await deps.repo.getProposal(proposalId);
-  if (!proposal) return { ok: false, message: 'Proposal not found.' };
-  if (proposal.status !== 'IN_REVIEW') return { ok: false, message: `Proposal is ${proposal.status}; only proposals in review can be rejected.` };
-  const nowIso = deps.now().toISOString();
-  await deps.repo.saveProposal({ ...proposal, status: 'REJECTED', rejectedBy: actor, rejectReason: reason.slice(0, 500), updatedAt: nowIso });
-  await deps.repo.clearActiveId(proposal.issueKey, proposal.pageId);
-  await deps.repo.appendAudit({ at: nowIso, action: 'PROPOSAL_REJECTED', actor, issueKey: proposal.issueKey, pageId: proposal.pageId, proposalId, outcome: 'rejected' });
+  const first = await deps.repo.getProposal(proposalId);
+  if (!first) return { ok: false, message: 'Proposal not found.' };
+  if (first.status !== 'IN_REVIEW') return { ok: false, message: `Proposal is ${first.status}; only proposals in review can be rejected.` };
+
+  // Same lock as publishing: a reject can never land in the middle of a publish
+  // (which would leave an updated page with a REJECTED status).
+  if (!(await deps.repo.acquirePublishLock(proposalId, actor))) {
+    return { ok: false, message: 'Someone is publishing this proposal right now, so it cannot be rejected. Refresh to see the result.' };
+  }
+  let proposal: Proposal;
+  try {
+    // Re-read under the lock: a publish may have finished between the first read and the lock.
+    const current = await deps.repo.getProposal(proposalId);
+    if (!current || current.status !== 'IN_REVIEW') {
+      return { ok: false, message: `Proposal is ${current?.status ?? 'gone'}; only proposals in review can be rejected.` };
+    }
+    assertTransition(current.status, 'REJECTED');
+    const nowIso = deps.now().toISOString();
+    proposal = { ...current, status: 'REJECTED', rejectedBy: actor, rejectReason: reason.slice(0, 500), updatedAt: nowIso };
+    await deps.repo.saveProposal(proposal);
+    await deps.repo.clearActiveId(proposal.issueKey, proposal.pageId);
+    await deps.repo.appendAudit({ at: nowIso, action: 'PROPOSAL_REJECTED', actor, issueKey: proposal.issueKey, pageId: proposal.pageId, proposalId, outcome: 'rejected' });
+  } finally {
+    await deps.repo.releasePublishLock(proposalId);
+  }
   // The reviewer decided the page needs no change from this draft: clear the "pending" notice.
-  if (deps.http) await syncNoticeForProposal(deps.http, { ...proposal, status: 'REJECTED' }, deps.now);
+  if (deps.http) await syncNoticeForProposal(deps.http, proposal, deps.now);
   return { ok: true, message: 'Proposal rejected. The page content was not changed.' };
 }

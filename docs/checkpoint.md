@@ -1,6 +1,6 @@
 # Checkpoint: what is verified and what is not
 
-Updated 2026-12-15. Rule from prompt P0/P8: nothing is listed as passed without terminal output.
+Updated 2026-12-20. Rule from prompt P0/P8: nothing is listed as passed without terminal output.
 
 ## Verified (terminal output observed)
 
@@ -11,6 +11,7 @@ Updated 2026-12-15. Rule from prompt P0/P8: nothing is listed as passed without 
 | Manifest valid: issue panel, `rovo:agent`, 2 `action`s, trigger, scopes, `app.compatibility` | `forge lint`: *No issues found* |
 | Strict TypeScript compiles | `tsc --noEmit` exit 0 |
 | 120 unit and integration tests pass | `vitest run`: *120 passed (120)* (2026-12-15) |
+| Review fixes #1 #4 #5 #6 #7 (2026-12-20): repair for a stuck PUBLISHING, edited comments (past the 1,500-char cut-off and uncited) need acknowledgement, backend refuses a draft for a page no longer linked, reject takes the publish lock, a bad space allowlist allows no space | `vitest run`: *145 passed (145)*; undoing each fix makes its tests fail (1–4 failures each) |
 | Page-notice tests can fail: removing the notice update from `createDraft` makes them fail | mutation run: *4 failed / 116 passed* |
 | The new link-permission test can fail: removing the EDIT_ISSUES check makes it fail | mutation run: *1 failed / 77 passed* |
 | The tests can fail: disabling the version guard makes the CONFLICT test fail | mutation run: *1 failed / 69 passed* |

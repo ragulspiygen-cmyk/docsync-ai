@@ -44,7 +44,7 @@ interface Proposal {
   decision: 'PROPOSE_UPDATE' | 'NEEDS_CONTEXT' | 'NO_CHANGE'; reason: string; targetSection: string;
   patchMode: 'replace' | 'append' | 'none'; oldText: string; newText: string; claims: Claim[];
   warnings: string[]; systemWarnings: string[]; pageVersionAtDraft: number; status: Status;
-  createdAt: string; approvedBy: string | null; publishedPageVersion: number | null; lastError: string | null; rejectReason: string | null;
+  createdAt: string; updatedAt?: string; approvedBy: string | null; publishedPageVersion: number | null; lastError: string | null; rejectReason: string | null;
 }
 interface AuditEntry { at: string; action: string; outcome: string; fromVersion?: number; toVersion?: number; errorClass?: string }
 interface PanelState {
@@ -59,6 +59,7 @@ interface PanelState {
   audit: AuditEntry[];
   agent: { key: string; name: string };
   allowlistConfigured: boolean;
+  allowlistError?: string | null;
 }
 type NoticeState = 'ISSUE_RESOLVED' | 'PENDING_REVIEW' | 'NEEDS_CONTEXT' | 'NEEDS_RERUN';
 interface Failure { ok: false; error?: string; errors?: string[]; code?: string }
@@ -181,6 +182,7 @@ const ProposalReview = ({ proposal, onChanged }: { proposal: Proposal; onChanged
   const [ackNewEvidence, setAckNewEvidence] = useState(false);
   const [needsNewEvidenceAck, setNeedsNewEvidenceAck] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [repairing, setRepairing] = useState(false);
   const [result, setResult] = useState<PublishResult | null>(null);
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
@@ -206,6 +208,21 @@ const ProposalReview = ({ proposal, onChanged }: { proposal: Proposal; onChanged
       setResult(r);
       if (r.outcome === 'NEEDS_ACK' && r.needs?.includes('newEvidence')) setNeedsNewEvidenceAck(true);
       if (r.outcome !== 'NEEDS_ACK') onChanged();
+    } else {
+      setResult({ outcome: 'FAILED', message: errorText(r) });
+    }
+  };
+
+  // A publish left in PUBLISHING (e.g. the function was killed mid-write) blocks the
+  // issue and the page banner until someone checks the page and settles the status.
+  const repair = async () => {
+    setRepairing(true);
+    setResult(null);
+    const r = await call<PublishResult | Failure>('repairPublish', { proposalId: proposal.proposalId });
+    setRepairing(false);
+    if ('outcome' in r) {
+      setResult(r);
+      if (r.outcome !== 'IN_PROGRESS') onChanged();
     } else {
       setResult({ outcome: 'FAILED', message: errorText(r) });
     }
@@ -268,13 +285,27 @@ const ProposalReview = ({ proposal, onChanged }: { proposal: Proposal; onChanged
         <SectionMessage appearance="warning"><Text>{proposal.lastError}</Text></SectionMessage>
       )}
 
+      {proposal.status === 'PUBLISHING' && (
+        <SectionMessage appearance="warning" title="Publish not finished">
+          <Stack space="space.100">
+            <Text>
+              {`A publish started ${fmt(proposal.updatedAt ?? proposal.createdAt)} has not finished. If it is still running, wait a moment and click Refresh. ` +
+                'If it was interrupted, Check and repair reads the Confluence page and sets the right status. It never writes to the page.'}
+            </Text>
+            <Inline space="space.100">
+              <LoadingButton appearance="primary" isLoading={repairing} onClick={repair}>Check and repair</LoadingButton>
+            </Inline>
+          </Stack>
+        </SectionMessage>
+      )}
+
       {publishable && (
         <Stack space="space.100">
           {allWarnings.length > 0 && (
             <Checkbox label="I reviewed the warnings and the cited evidence" isChecked={ackWarnings} onChange={(e) => setAckWarnings(Boolean(e.target.checked))} />
           )}
           {needsNewEvidenceAck && (
-            <Checkbox label="New Jira activity since this draft does not change the proposal" isChecked={ackNewEvidence} onChange={(e) => setAckNewEvidence(Boolean(e.target.checked))} />
+            <Checkbox label="New or edited Jira activity since this draft does not change the proposal" isChecked={ackNewEvidence} onChange={(e) => setAckNewEvidence(Boolean(e.target.checked))} />
           )}
           <Inline space="space.100">
             <LoadingButton appearance="primary" isLoading={publishing} isDisabled={allWarnings.length > 0 && !ackWarnings} onClick={publish}>
@@ -541,6 +572,12 @@ const App = () => {
             ? <Lozenge>no pending notice</Lozenge>
             : <Lozenge appearance={state.pageNotice === 'PENDING_REVIEW' ? 'inprogress' : 'new'}>{NOTICE_LABEL[state.pageNotice]}</Lozenge>}
         </Inline>
+      )}
+
+      {state.allowlistError && (
+        <SectionMessage appearance="error" title="Space allowlist misconfigured">
+          <Text>{state.allowlistError}</Text>
+        </SectionMessage>
       )}
 
       {!state.allowlistConfigured && (

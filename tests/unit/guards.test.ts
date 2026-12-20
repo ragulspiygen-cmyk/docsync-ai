@@ -87,5 +87,23 @@ describe('config', () => {
     expect(c.allowedSpaceIds).toEqual(['98306', '131074']);
     expect(isSpaceAllowed(c, '98306')).toBe(true);
     expect(isSpaceAllowed(c, '1')).toBe(false);
+    expect(c.allowlistError).toContain('abc');
+    expect(c.allowlistError).toContain('ignored');
+  });
+
+  it('fails closed when the allowlist has no valid space ID', () => {
+    for (const value of ['ENG', 'ENG, DOCS', ' , ']) {
+      const c = loadConfig({ DOCSYNC_ALLOWED_SPACE_IDS: value });
+      expect(c.allowedSpaceIds).toEqual([]);
+      expect(isSpaceAllowed(c, '98306')).toBe(false);
+      expect(c.allowlistError).toContain('no Confluence space is allowed');
+    }
+    expect(loadConfig({ DOCSYNC_ALLOWED_SPACE_IDS: 'ENG' }).allowlistError).toContain('ENG');
+  });
+
+  it('a valid allowlist or no allowlist reports no error', () => {
+    expect(loadConfig({ DOCSYNC_ALLOWED_SPACE_IDS: '98306,131074' }).allowlistError).toBeUndefined();
+    expect(loadConfig({ DOCSYNC_ALLOWED_SPACE_IDS: '   ' }).allowedSpaceIds).toBeNull();
+    expect(loadConfig({}).allowlistError).toBeUndefined();
   });
 });

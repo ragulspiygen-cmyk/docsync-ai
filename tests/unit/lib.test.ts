@@ -66,3 +66,20 @@ describe('text helpers', () => {
     expect(canonicalJson({ b: 1, a: { d: 2, c: 3 } })).toBe(canonicalJson({ a: { c: 3, d: 2 }, b: 1 }));
   });
 });
+
+describe('evidence hashes (edits past the 1,500-character cut-off)', () => {
+  it('detects an edit after the cut-off and keeps old hashes valid for short text', async () => {
+    const { buildCatalog, hashSourceText, MAX_SOURCE_TEXT } = await import('../../src/domain/evidence');
+    const { sha256 } = await import('../../src/lib/hash');
+    const long = 'a'.repeat(MAX_SOURCE_TEXT + 500);
+    const before = buildCatalog('SHOP-1', [{ id: 'jira-comment:1', kind: 'comment', label: 'c', text: long }], []);
+    const after = buildCatalog('SHOP-1', [{ id: 'jira-comment:1', kind: 'comment', label: 'c', text: long + 'b' }], []);
+    expect(before.sources[0]!.text).toBe(after.sources[0]!.text); // the visible text is the same
+    expect(hashSourceText(before.sources[0]!)).not.toBe(hashSourceText(after.sources[0]!));
+    expect(before.sourceFingerprint).not.toBe(after.sourceFingerprint);
+
+    const short = buildCatalog('SHOP-1', [{ id: 'jira-comment:2', kind: 'comment', label: 'c', text: 'short' }], []);
+    expect(hashSourceText(short.sources[0]!)).toBe(sha256('jira-comment:2\nshort')); // formula used by earlier versions
+    expect(Object.keys(short.sources[0]!)).not.toContain('truncated');
+  });
+});

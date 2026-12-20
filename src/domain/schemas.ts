@@ -94,6 +94,11 @@ export const ProposalSchema = z.object({
   citedSourceHashes: z.record(z.string(), z.string()),
   /** Every Jira source ID present at drafting time, used to count new evidence later. */
   sourceIdsAtDraft: z.array(z.string()),
+  /**
+   * Hash of every Jira source when drafted, cited or not, so an edit to any of
+   * them asks the reviewer to confirm. Optional: older proposals lack it.
+   */
+  sourceHashesAtDraft: z.record(z.string(), z.string()).optional(),
   status: ProposalStatusSchema,
   createdBy: z.string(),
   createdAt: z.string(),

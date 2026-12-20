@@ -19,7 +19,7 @@ import { ApiError, describeApiError } from '../services/http';
 import { getIssueSummary } from '../services/jira';
 import { linkIssuePage, unlinkIssuePage } from '../services/linking';
 import { loadNoticeView, readPageNotice, type NoticeState } from '../services/pageNotice';
-import { approveAndPublish, rejectProposal } from '../services/publisher';
+import { approveAndPublish, rejectProposal, repairInterruptedPublish } from '../services/publisher';
 
 interface ResolverContext {
   accountId?: string;
@@ -101,6 +101,7 @@ resolver.define('getPanelState', async ({ context }) =>
       audit: audit.slice(0, 20),
       agent: { key: AGENT_KEY, name: AGENT_NAME },
       allowlistConfigured: config.allowedSpaceIds !== null,
+      allowlistError: config.allowlistError ?? null,
     };
   }),
 );
@@ -167,6 +168,19 @@ resolver.define('approveAndPublish', async ({ payload, context }) =>
       { http: userHttp(), repo: r, config: loadConfig(), now: () => new Date() },
       { proposalId: proposal.proposalId, actor: actorFrom(ctx), acknowledgeWarnings: p.acknowledgeWarnings === true, acknowledgeNewEvidence: p.acknowledgeNewEvidence === true },
     );
+  }),
+);
+
+/** "Check and repair" for a publish left in PUBLISHING. Reads the page as the user; never writes to it. */
+resolver.define('repairPublish', async ({ payload, context }) =>
+  guarded(async () => {
+    const ctx = context as ResolverContext;
+    const issueKey = issueKeyFrom(ctx);
+    const p = payload as { proposalId?: string };
+    const r = repo();
+    const proposal = p.proposalId ? await r.getProposal(p.proposalId) : undefined;
+    if (!proposal || proposal.issueKey !== issueKey) return { outcome: 'NOT_FOUND', message: 'Proposal not found for this issue.' };
+    return repairInterruptedPublish({ http: userHttp(), repo: r, config: loadConfig(), now: () => new Date() }, proposal.proposalId, actorFrom(ctx));
   }),
 );
 
