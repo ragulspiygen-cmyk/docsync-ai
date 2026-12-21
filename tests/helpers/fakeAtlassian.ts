@@ -92,7 +92,11 @@ export class FakeAtlassian implements ProductHttp {
       const startAt = Number(/startAt=(\d+)/.exec(path)?.[1] ?? 0);
       return response(200, { comments: this.comments.slice(startAt, startAt + 50), total: this.comments.length });
     }
-    if (path.startsWith(`/rest/api/3/issue/${key}/changelog`)) return response(200, { values: this.changelog, isLast: true });
+    if (path.startsWith(`/rest/api/3/issue/${key}/changelog`)) {
+      const startAt = Number(/startAt=(\d+)/.exec(path)?.[1] ?? 0);
+      const values = this.changelog.slice(startAt, startAt + 50);
+      return response(200, { values, total: this.changelog.length, isLast: startAt + values.length >= this.changelog.length });
+    }
     return response(404, { errorMessages: ['Issue does not exist or you do not have permission to see it.'] });
   }
 

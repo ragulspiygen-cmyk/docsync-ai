@@ -64,6 +64,7 @@ export async function readContext(payload: ActionPayload) {
       },
       sources: catalog.sources.map((s) => ({ id: s.id, kind: s.kind, author: s.author, createdAt: s.createdAt, flags: s.flags, text: s.text })),
       withheld: catalog.withheld,
+      notes: catalog.notes,
       binding: { pageVersion: page.version, sourceFingerprint: citable.sourceFingerprint },
       instructions:
         'Cite only IDs listed in sources (or page.sourceId). To save, call save-docsync-draft with pageVersion and sourceFingerprint copied exactly from binding. ' +

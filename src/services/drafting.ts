@@ -58,7 +58,7 @@ export interface LoadedContext {
 /** Loads issue evidence and the linked page in parallel, with the caller's permissions. */
 export async function loadContext(http: ProductHttp, issueKey: string, pageId: string): Promise<LoadedContext> {
   const [{ issue, catalog }, page] = await Promise.all([loadIssueEvidence(http, issueKey), getPage(http, pageId)]);
-  const citable = buildCatalog(issueKey, [...catalog.sources, pageSource(page)], catalog.withheld);
+  const citable = buildCatalog(issueKey, [...catalog.sources, pageSource(page)], catalog.withheld, catalog.notes);
   // Keep the Jira-only fingerprint: page changes are tracked by version, not by this hash.
   citable.sourceFingerprint = catalog.sourceFingerprint;
   return { issue, page, catalog, citable };
@@ -125,7 +125,7 @@ export async function createDraft(
   ];
   if (citationErrors.length) return { ok: false, code: 'VALIDATION', errors: citationErrors };
 
-  const secretHits = findSecrets([input.newText, input.reason, ...input.claims.map((c) => c.text), ...input.warnings].join('\n'));
+  const secretHits = findSecrets([input.targetSection, input.newText, input.reason, ...input.claims.map((c) => c.text), ...input.warnings].join('\n'));
   if (secretHits.length) {
     return { ok: false, code: 'SECRET', errors: [`Draft appears to contain credentials (${secretHits.join(', ')}). Remove them; secrets must never be documented.`] };
   }
@@ -143,6 +143,7 @@ export async function createDraft(
     if (oldText.trim() === input.newText.trim()) {
       return { ok: false, code: 'VALIDATION', errors: ['Proposed text is identical to the current section. Use NO_CHANGE instead.'] };
     }
+    systemWarnings.push(...citable.notes);
     const bySourceId = new Map(citable.sources.map((s) => [s.id, s]));
     const citedTexts = [...new Set(citedIds)].map((id) => bySourceId.get(id)?.text ?? '');
     for (const token of findUnsupportedTokens(input.newText, [...citedTexts, oldText, input.issueKey])) {

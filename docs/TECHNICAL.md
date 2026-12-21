@@ -187,7 +187,7 @@ The backend, not the model, defines what may be cited. The catalog is built with
 | `confluence-page:<id>:v<n>` | the linked page snapshot (text, truncated to 8,000 chars) |
 
 - **Restricted comments:** comments with `visibility` (role or group) or `jsdPublic: false` are **withheld**. They are listed by ID only and cannot be cited. This prevents restricted information leaking into a page with a wider audience.
-- **Bounding:** each source is truncated to 1,500 chars, with an explicit `…[truncated]` marker.
+- **Bounding:** each Jira source is truncated to 1,500 chars and the page to 8,000, with an explicit `…[truncated]` marker. The newest 100 comments and changelog entries are read; anything left out is reported to the agent and as a reviewer warning.
 - **Fingerprint:** SHA-256 over the canonical JSON of all Jira sources (`id`, `text`), sorted by ID.
 - **Per-claim hashes:** `citedSourceHashes[id] = sha256(id + text)`, stored with the proposal.
 - **Drift detection at publish time** (`detectDrift`): *missingCited* (deleted or hidden) and *changedCited* (edited) are hard blocks and set the status to `STALE`. *addedCount* (new activity) needs the reviewer's explicit acknowledgement.

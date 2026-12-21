@@ -108,34 +108,22 @@ export async function canEditIssue(http: ProductHttp, issueKey: string): Promise
   return res.permissions?.EDIT_ISSUES?.havePermission === true;
 }
 
-async function fetchComments(http: ProductHttp, issueKey: string): Promise<RawComment[]> {
-  const all: RawComment[] = [];
-  for (let startAt = 0; startAt < MAX_COMMENTS; startAt += PAGE_SIZE) {
-    const page = await getJson<{ comments?: RawComment[]; total?: number }>(
-      http,
-      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/comment?orderBy=created&startAt=${startAt}&maxResults=${PAGE_SIZE}`,
-      'Read Jira comments',
-    );
-    const comments = page.comments ?? [];
-    all.push(...comments);
-    if (comments.length < PAGE_SIZE || all.length >= (page.total ?? 0)) break;
+/**
+ * Reads the newest `max` items of a list that Jira returns oldest first, in that
+ * order. Late comments often reverse early ones, so the oldest are left out.
+ */
+async function fetchNewest<T>(http: ProductHttp, path: string, field: 'comments' | 'values', max: number, what: string): Promise<{ items: T[]; total: number }> {
+  const read = async (startAt: number) => {
+    const page = await getJson<{ comments?: T[]; values?: T[]; total?: number }>(http, `${path}startAt=${startAt}&maxResults=${PAGE_SIZE}`, what);
+    return { items: page[field] ?? [], total: page.total };
+  };
+  const first = await read(0);
+  const total = first.total ?? first.items.length;
+  const items = total > max ? [] : first.items;
+  for (let startAt = total > max ? total - max : PAGE_SIZE; startAt < total; startAt += PAGE_SIZE) {
+    items.push(...(await read(startAt)).items);
   }
-  return all.slice(0, MAX_COMMENTS);
-}
-
-async function fetchChangelog(http: ProductHttp, issueKey: string): Promise<RawChangelog[]> {
-  const all: RawChangelog[] = [];
-  for (let startAt = 0; startAt < MAX_CHANGELOG; startAt += PAGE_SIZE) {
-    const page = await getJson<{ values?: RawChangelog[]; isLast?: boolean }>(
-      http,
-      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/changelog?startAt=${startAt}&maxResults=${PAGE_SIZE}`,
-      'Read Jira changelog',
-    );
-    const values = page.values ?? [];
-    all.push(...values);
-    if (page.isLast !== false || values.length < PAGE_SIZE) break;
-  }
-  return all.slice(0, MAX_CHANGELOG);
+  return { items: items.slice(-max), total };
 }
 
 function flagsFor(text: string): string[] | undefined {
@@ -154,7 +142,13 @@ export async function loadIssueEvidence(
 ): Promise<{ issue: JiraIssueSummary; catalog: EvidenceCatalog }> {
   const raw = await fetchRawIssue(http, issueKey);
   const issue = toSummary(raw);
-  const [comments, changelog] = await Promise.all([fetchComments(http, issueKey), fetchChangelog(http, issueKey)]);
+  const [comments, changelog] = await Promise.all([
+    fetchNewest<RawComment>(http, `/rest/api/3/issue/${encodeURIComponent(issueKey)}/comment?orderBy=created&`, 'comments', MAX_COMMENTS, 'Read Jira comments'),
+    fetchNewest<RawChangelog>(http, `/rest/api/3/issue/${encodeURIComponent(issueKey)}/changelog?`, 'values', MAX_CHANGELOG, 'Read Jira changelog'),
+  ]);
+  const notes: string[] = [];
+  if (comments.total > MAX_COMMENTS) notes.push(`Only the newest ${MAX_COMMENTS} of ${comments.total} Jira comments were read.`);
+  if (changelog.total > MAX_CHANGELOG) notes.push(`Only the newest ${MAX_CHANGELOG} of ${changelog.total} Jira changelog entries were read.`);
 
   const sources: EvidenceSource[] = [];
   const withheld: WithheldSource[] = [];
@@ -172,7 +166,7 @@ export async function loadIssueEvidence(
     sources.push({ id: `jira-issue:${issue.key}:description`, kind: 'issue-field', label: 'Issue description', text: description, updatedAt: issue.updated, flags: flagsFor(description) });
   }
 
-  for (const c of comments) {
+  for (const c of comments.items) {
     const id = `jira-comment:${c.id}`;
     if (c.visibility?.type) {
       withheld.push({ id, reason: `Restricted to ${c.visibility.type} "${c.visibility.value ?? ''}"` });
@@ -196,7 +190,7 @@ export async function loadIssueEvidence(
     });
   }
 
-  for (const h of changelog) {
+  for (const h of changelog.items) {
     const items = (h.items ?? []).filter((i) => RELEVANT_CHANGELOG_FIELDS.has((i.field ?? '').toLowerCase()));
     if (items.length === 0) continue;
     const text = items
@@ -209,5 +203,5 @@ export async function loadIssueEvidence(
     sources.push({ id: `jira-changelog:${h.id}`, kind: 'changelog', label: `Change by ${h.author?.displayName ?? 'unknown'}`, author: h.author?.displayName, createdAt: h.created, text });
   }
 
-  return { issue, catalog: buildCatalog(issue.key, sources, withheld) };
+  return { issue, catalog: buildCatalog(issue.key, sources, withheld, notes) };
 }

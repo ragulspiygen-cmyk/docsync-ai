@@ -5,7 +5,7 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig, type AppConfig } from '../../src/config';
-import { verifySection } from '../../src/domain/managedSection';
+import { listManagedSlugs, verifySection } from '../../src/domain/managedSection';
 import { createDraft, loadContext, type DraftDeps } from '../../src/services/drafting';
 import { approveAndPublish, rejectProposal, repairInterruptedPublish, type PublishDeps } from '../../src/services/publisher';
 import { linkIssuePage, unlinkIssuePage } from '../../src/services/linking';
@@ -59,6 +59,41 @@ describe('evidence context', () => {
     expect(citable.sources.some((s) => s.id === 'confluence-page:65601:v4')).toBe(true);
     // Rank-only changelog entries are noise and excluded.
     expect(catalog.sources.some((s) => s.id === 'jira-changelog:10302')).toBe(false);
+  });
+});
+
+describe('evidence limits', () => {
+  const adf = (text: string) => ({ type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });
+  const comments = (n: number) => Array.from({ length: n }, (_, i) => ({ id: String(20000 + i), author: { displayName: 'x' }, created: 'x', updated: 'x', body: adf(`comment ${i}`) }));
+  const commentIds = (sources: Array<{ id: string; kind: string }>) => sources.filter((s) => s.kind === 'comment').map((s) => Number(s.id.split(':')[1]) - 20000);
+
+  it.each([[50, 0], [51, 0], [100, 0], [101, 1], [230, 130]])('%i comments: keeps the newest 100 in order', async (total, first) => {
+    fake.comments = comments(total);
+    const { catalog } = await loadContext(fake, 'SHOP-105', '65601');
+    expect(commentIds(catalog.sources)).toEqual(Array.from({ length: total - first }, (_, i) => first + i));
+    expect(catalog.notes).toEqual(first ? [`Only the newest 100 of ${total} Jira comments were read.`] : []);
+  });
+
+  it('keeps the newest changelog entries and warns the reviewer about what was left out', async () => {
+    fake.changelog = Array.from({ length: 120 }, (_, i) => ({ id: String(30000 + i), author: { displayName: 'x' }, created: 'x', items: [{ field: 'status', fromString: 'a', toString: `s${i}` }] }));
+    const { catalog } = await loadContext(fake, 'SHOP-105', '65601');
+    const ids = catalog.sources.filter((s) => s.kind === 'changelog').map((s) => s.id);
+    expect([ids.length, ids[0], ids.at(-1)]).toEqual([100, 'jira-changelog:30020', 'jira-changelog:30119']);
+    const d = await draft();
+    if (!d.ok) throw new Error(d.errors.join());
+    expect(d.proposal.systemWarnings).toContain('Only the newest 100 of 120 Jira changelog entries were read.');
+  });
+
+  it('gives the agent up to 8,000 characters of the page, while comments stay at 1,500', async () => {
+    fake.page.body = `<p>${'word '.repeat(1200)}</p><p>LATE FACT</p>`;
+    fake.comments[0]!.body = adf('c'.repeat(3000));
+    const { citable } = await loadContext(fake, 'SHOP-105', '65601');
+    expect(citable.sources.find((s) => s.kind === 'page')!.text).toContain('LATE FACT');
+    expect(citable.sources.find((s) => s.kind === 'comment')!.text.length).toBeLessThanOrEqual(1500);
+    fake.page.body = `<p>${'word '.repeat(3000)}</p>`;
+    const long = (await loadContext(fake, 'SHOP-105', '65601')).citable.sources.find((s) => s.kind === 'page')!.text;
+    expect(long.length).toBeLessThanOrEqual(8000);
+    expect(long).toContain('[truncated]');
   });
 });
 
@@ -141,6 +176,22 @@ describe('draft validation gate', () => {
     const d = await draft({ ...goodInput(), newText: 'Use api_key=sk_live_abcdefghijkl to test.' });
     expect(d.ok).toBe(false);
     if (!d.ok) expect(d.code).toBe('SECRET');
+  });
+
+  it('blocks a secret in the section heading', async () => {
+    const d = await draft({ ...goodInput(), targetSection: 'Key AKIAABCDEFGHIJKLMNOP' });
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.code).toBe('SECRET');
+  });
+
+  it('two non-Latin headings become two sections', async () => {
+    for (const targetSection of ['கட்டணம்', '支払い']) {
+      const d = await draft({ ...goodInput(), targetSection });
+      if (!d.ok) throw new Error(d.errors.join());
+      expect(d.proposal.patchMode).toBe('append');
+      expect((await approve(d.proposal.proposalId)).outcome).toBe('VERIFIED');
+    }
+    expect(listManagedSlugs(fake.page.body)).toHaveLength(2);
   });
 
   it('refuses pages other than the linked one', async () => {

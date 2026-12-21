@@ -34,6 +34,8 @@ export interface EvidenceCatalog {
   issueKey: string;
   sources: EvidenceSource[];
   withheld: WithheldSource[];
+  /** Limits the reviewer and the agent must know about, e.g. older comments that were not read. */
+  notes: string[];
   /** Hash over every source (id + text), changes when any Jira evidence changes. */
   sourceFingerprint: string;
 }
@@ -50,9 +52,10 @@ export function hashSourceText(source: Pick<EvidenceSource, 'id' | 'text' | 'con
   return source.contentHash ?? sha256(source.id + '\n' + source.text);
 }
 
-export function buildCatalog(issueKey: string, sources: EvidenceSource[], withheld: WithheldSource[]): EvidenceCatalog {
+export function buildCatalog(issueKey: string, sources: EvidenceSource[], withheld: WithheldSource[], notes: string[] = []): EvidenceCatalog {
   const bounded = sources.map((s) => {
-    const text = truncate(s.text, MAX_SOURCE_TEXT);
+    // The page has its own, larger limit, already applied by pageSource().
+    const text = s.kind === 'page' ? s.text : truncate(s.text, MAX_SOURCE_TEXT);
     return { ...s, text, contentHash: s.contentHash ?? sha256(s.id + '\n' + s.text), truncated: text !== s.text };
   });
   const fingerprintInput = bounded
@@ -64,6 +67,7 @@ export function buildCatalog(issueKey: string, sources: EvidenceSource[], withhe
     issueKey,
     sources: bounded.map(({ truncated: _truncated, ...s }) => s),
     withheld,
+    notes,
     sourceFingerprint: sha256(canonicalJson(fingerprintInput)),
   };
 }

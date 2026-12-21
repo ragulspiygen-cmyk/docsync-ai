@@ -81,15 +81,23 @@ const NOTICE_LABEL: Record<NoticeState, string> = {
 const POLL_MS = 5000;
 const POLL_LIMIT = 36;
 
-/** invoke() returns the body directly unless metadata was requested; unwrap both shapes. */
-async function call<T>(key: string, payload?: Record<string, unknown>): Promise<T> {
-  const r = (await invoke<T>(key, payload ?? {})) as unknown;
+/**
+ * invoke() returns the body directly unless metadata was requested; unwrap both shapes.
+ * A failed call (network, timeout) becomes a Failure, so no button is left spinning.
+ */
+async function call<T>(key: string, payload?: Record<string, unknown>): Promise<T | Failure> {
+  let r: unknown;
+  try {
+    r = await invoke<T>(key, payload ?? {});
+  } catch {
+    return { ok: false, error: 'DocSync AI did not respond, so the result is unknown. Click Refresh to see the current state before you try again.' };
+  }
   if (r && typeof r === 'object' && 'body' in r && 'metadata' in r) return (r as { body: T }).body;
   return r as T;
 }
 
 const fmt = (iso?: string) => (iso ? new Date(iso).toLocaleString() : '');
-const errorText = (r: Failure) => r.error ?? (r.errors ?? []).join(' ') ?? 'Something went wrong.';
+const errorText = (r: Failure) => r.error ?? ((r.errors ?? []).join(' ') || 'Something went wrong.');
 
 // ── Reusable bits ───────────────────────────────────────────────────────────
 const TextBlock = ({ label, text, tone }: { label: string; text: string; tone: 'old' | 'new' }) => (
@@ -121,7 +129,7 @@ const PageLink = ({ state, onChanged }: { state: PanelState; onChanged: () => vo
   const link = async () => {
     setBusy(true);
     setError(null);
-    const r = await call<{ ok: true } | Failure>('linkPage', { pageRef });
+    const r = await call<{ ok: true }>('linkPage', { pageRef });
     setBusy(false);
     if (r.ok) { setPageRef(''); setEditing(false); onChanged(); } else setError(errorText(r));
   };
@@ -195,14 +203,14 @@ const ProposalReview = ({ proposal, onChanged }: { proposal: Proposal; onChanged
 
   const loadEvidence = async () => {
     setEvidenceError(null);
-    const r = await call<{ ok: true; sources: EvidenceSource[] } | Failure>('getEvidence');
+    const r = await call<{ ok: true; sources: EvidenceSource[] }>('getEvidence');
     if (r.ok) setEvidence(r.sources); else setEvidenceError(errorText(r));
   };
 
   const publish = async () => {
     setPublishing(true);
     setResult(null);
-    const r = await call<PublishResult | Failure>('approveAndPublish', { proposalId: proposal.proposalId, acknowledgeWarnings: ackWarnings, acknowledgeNewEvidence: ackNewEvidence });
+    const r = await call<PublishResult>('approveAndPublish', { proposalId: proposal.proposalId, acknowledgeWarnings: ackWarnings, acknowledgeNewEvidence: ackNewEvidence });
     setPublishing(false);
     if ('outcome' in r) {
       setResult(r);
@@ -218,7 +226,7 @@ const ProposalReview = ({ proposal, onChanged }: { proposal: Proposal; onChanged
   const repair = async () => {
     setRepairing(true);
     setResult(null);
-    const r = await call<PublishResult | Failure>('repairPublish', { proposalId: proposal.proposalId });
+    const r = await call<PublishResult>('repairPublish', { proposalId: proposal.proposalId });
     setRepairing(false);
     if ('outcome' in r) {
       setResult(r);
@@ -229,9 +237,9 @@ const ProposalReview = ({ proposal, onChanged }: { proposal: Proposal; onChanged
   };
 
   const reject = async () => {
-    const r = await call<{ ok: boolean; message: string }>('rejectProposal', { proposalId: proposal.proposalId, reason: rejectReason });
+    const r = await call<{ ok: true; message: string } | { ok: false; message: string }>('rejectProposal', { proposalId: proposal.proposalId, reason: rejectReason });
     setRejecting(false);
-    setResult({ outcome: r.ok ? 'REJECTED' : 'FAILED', message: r.message });
+    setResult({ outcome: r.ok ? 'REJECTED' : 'FAILED', message: 'message' in r ? r.message : errorText(r) });
     onChanged();
   };
 
@@ -348,7 +356,7 @@ const ManualDraft = ({ issueKey, onDone }: { issueKey: string; onDone: () => voi
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    call<{ ok: true; sources: EvidenceSource[] } | Failure>('getEvidence').then((r) => (r.ok ? setSources(r.sources) : setError(errorText(r))));
+    call<{ ok: true; sources: EvidenceSource[] }>('getEvidence').then((r) => (r.ok ? setSources(r.sources) : setError(errorText(r))));
   }, []);
 
   const toggle = (id: string, on: boolean) => {
@@ -361,7 +369,7 @@ const ManualDraft = ({ issueKey, onDone }: { issueKey: string; onDone: () => voi
     setBusy(true);
     setError(null);
     const isUpdate = decision.value === 'PROPOSE_UPDATE';
-    const r = await call<{ ok: true } | Failure>('createManualDraft', {
+    const r = await call<{ ok: true }>('createManualDraft', {
       decision: decision.value,
       reason: reason || (isUpdate ? `Manual documentation update for ${issueKey}` : decision.label),
       targetSection: isUpdate ? targetSection : '',
@@ -464,7 +472,7 @@ const App = () => {
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
-    const r = await call<PanelState | Failure>('getPanelState');
+    const r = await call<PanelState>('getPanelState');
     setRefreshing(false);
     if (r.ok) { setState(r); setLoadError(null); } else setLoadError(errorText(r));
   }, []);
@@ -491,7 +499,7 @@ const App = () => {
         setWaitingForRovo(false);
         return;
       }
-      call<PanelState | Failure>('getPanelState').then((r) => { if (r.ok) setState(r); }).catch(() => undefined);
+      call<PanelState>('getPanelState').then((r) => { if (r.ok) setState(r); });
     }, POLL_MS);
     return () => clearInterval(timer);
   }, [waitingForRovo]);
@@ -609,7 +617,7 @@ const App = () => {
 
       {manual && <ManualDraft issueKey={state.issue.key} onDone={() => { setManual(false); refresh(); }} />}
 
-      {latest && <ProposalReview key={latest.proposalId + latest.status} proposal={latest} onChanged={refresh} />}
+      {latest && <ProposalReview key={latest.proposalId} proposal={latest} onChanged={refresh} />}
 
       {(state.proposals.length > 0 || state.audit.length > 0) && <History proposals={state.proposals} audit={state.audit} />}
     </Stack>

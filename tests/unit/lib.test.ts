@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { adfToText } from '../../src/lib/adf';
-import { isIssueKey, parsePageRef, slugify } from '../../src/lib/ids';
+import { SLUG_RE, isIssueKey, parsePageRef, slugify } from '../../src/lib/ids';
 import { canonicalJson } from '../../src/lib/hash';
 import { decodeEntities, escapeXml, storageToText } from '../../src/lib/text';
 
@@ -25,6 +25,15 @@ describe('ids', () => {
     expect(slugify('Duplicate request handling')).toBe('duplicate-request-handling');
     expect(slugify('  Retries & Idempotency!! ')).toBe('retries-idempotency');
     expect(slugify('***')).toBe('docsync-update');
+    expect(slugify('Résumé guide')).toBe('re-sume-guide'); // accented Latin keeps its existing slug
+    // Dropped letters add a hash, so different headings never share a section.
+    const mixed = ['கட்டணம்', '支払い', 'API 支払い', 'API 返金', '支'.repeat(80)].map(slugify);
+    expect(new Set(mixed).size).toBe(mixed.length);
+    for (const s of mixed) {
+      expect(s).toMatch(SLUG_RE);
+      expect(s.length).toBeLessThanOrEqual(60);
+      expect(slugify(s)).toBe(s); // the agent sends an existing slug back as the heading
+    }
     expect(slugify('x'.repeat(100)).length).toBeLessThanOrEqual(60);
   });
 });
