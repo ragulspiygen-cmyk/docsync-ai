@@ -93,6 +93,7 @@ docs/                        judge setup, demo script, architecture notes, AI pr
 npm install
 npm run typecheck      # tsc --noEmit, strict
 npm test               # vitest
+npm run local          # test page for every feature, see local/README.md
 forge lint
 forge deploy --non-interactive -e development
 forge install --non-interactive --site <site>.atlassian.net --product jira -e development

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DocSync AI test page</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>DocSync AI test page</h1>
+  <span id="mode" class="mode">Loading…</span>
+  <span id="ids" class="quiet"></span>
+</header>
+<p id="status" role="status" aria-live="polite">Link the page in the Jira panel to begin, or run all checks.</p>
+<main>
+  <section aria-labelledby="h-jira">
+    <h2 id="h-jira">Jira: the DocSync panel</h2>
+    <div id="panel"></div>
+  </section>
+  <div class="side">
+    <section aria-labelledby="h-page">
+      <h2 id="h-page">Confluence: the page</h2>
+      <div id="banner"></div>
+      <h3><span id="page-title">Loading…</span> <span id="page-version" class="lozenge"></span></h3>
+      <a id="page-link" target="_blank" rel="noreferrer" hidden>Open the real page</a>
+      <div id="sections"></div>
+    </section>
+    <section aria-labelledby="h-tools">
+      <h2 id="h-tools">Make something happen</h2>
+      <div class="inline">
+        <button type="button" data-tool="resolve">Mark issue done</button>
+        <button type="button" data-tool="comment">Add a Jira comment</button>
+        <button type="button" data-tool="edit">Edit the page by hand</button>
+        <button type="button" data-tool="restore">Put the page back</button>
+      </div>
+      <p class="quiet note">Rovo's AI only runs inside Atlassian. Here, the "Rovo" buttons in the panel use a fixed script in its place.</p>
+    </section>
+    <section aria-labelledby="h-checks">
+      <h2 id="h-checks">Check every feature</h2>
+      <button type="button" id="run" class="primary">Run all checks</button>
+      <ol id="checks"></ol>
+    </section>
+  </div>
+</main>
+<script type="module" src="/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,68 @@
+:root { --ink: #1d2125; --quiet: #5c6470; --line: #d5d9e0; --bg: #f4f5f7; --blue: #0c5bd1; --green: #17693f; --amber: #8a4b00; --red: #ae2a19; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 20px clamp(12px, 3vw, 32px) 40px; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+h1 { font-size: 1.4rem; margin: 0; }
+h2 { font-size: 1rem; margin: 0 0 12px; color: var(--quiet); }
+h3 { font-size: 1.05rem; margin: 0; }
+h4 { font-size: .9rem; margin: 12px 0 4px; }
+p { margin: 0; overflow-wrap: anywhere; }
+a { color: var(--blue); }
+main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; align-items: start; }
+.side { display: grid; gap: 16px; }
+section { min-width: 0; padding: 16px; background: #fff; border: 1px solid var(--line); border-radius: 8px; }
+#status { min-height: 1.5em; margin: 12px 0 16px; }
+.failed { color: var(--red); }
+.quiet { color: var(--quiet); font-size: .875rem; }
+.note { margin-top: 12px; }
+.mode { padding: 2px 10px; border-radius: 4px; background: #e4e7ec; font-weight: 600; }
+.mode.real { background: #d9f2e4; color: var(--green); }
+.stack { display: grid; gap: 12px; min-width: 0; }
+.inline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.box { flex: 1 1 200px; min-width: 0; border-radius: 6px; }
+.box.new, .box.old, .box.outlined { padding: 10px; }
+.box.new, .section-text { background: #e1f5ea; }
+.box.old { background: #eef0f3; }
+.box.outlined { border: 1px solid var(--line); }
+.section-text { white-space: pre-line; padding: 10px; border-radius: 6px; }
+
+button { min-height: 36px; padding: 6px 14px; border: 1px solid #8590a2; border-radius: 6px; background: #fff; color: var(--ink); font: inherit; cursor: pointer; }
+button:hover:not(:disabled) { background: #eef0f3; }
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+button.primary:hover:not(:disabled) { background: #0a4cad; }
+button.danger { background: var(--red); border-color: var(--red); color: #fff; }
+button.danger:hover:not(:disabled) { background: #8f2215; }
+:focus-visible { outline: 3px solid #6aa3f5; outline-offset: 2px; }
+input:not([type=checkbox]), textarea, select { width: 100%; padding: 8px 10px; border: 1px solid #8590a2; border-radius: 6px; background: #fff; color: inherit; font: inherit; }
+.check { display: flex; gap: 8px; align-items: flex-start; }
+.check input { margin-top: 5px; }
+.check span { min-width: 0; overflow-wrap: anywhere; }
+
+.lozenge, .tag { padding: 2px 7px; border-radius: 4px; background: #e4e7ec; font-size: .75rem; font-weight: 600; }
+.lozenge.success { background: #d9f2e4; color: var(--green); }
+.lozenge.removed { background: #fde6e3; color: var(--red); }
+.lozenge.moved { background: #fdeccf; color: var(--amber); }
+.lozenge.inprogress, .lozenge.new { background: #dfeafd; color: #0a4cad; }
+.message { display: grid; gap: 8px; padding: 12px; border-radius: 6px; background: #e9f1fe; }
+.message.warning { background: #fdf2dc; }
+.message.error { background: #fdebe9; }
+.message.success { background: #e1f5ea; }
+#banner:not(:empty) { margin-bottom: 12px; }
+
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
+.tabs button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; }
+.tabs button[aria-selected=true] { border-bottom-color: var(--blue); font-weight: 600; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+th, td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); text-align: left; }
+#checks { display: grid; gap: 8px; margin: 12px 0 0; padding-left: 24px; }
+#checks small { display: block; overflow-wrap: anywhere; }
+#checks .pass small { color: var(--green); }
+#checks .fail small { color: var(--red); }
+#checks .running { font-weight: 600; }
+
+.spin { display: inline-block; width: 13px; height: 13px; margin-right: 7px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -2px; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 3s; } }
+@media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); } }
